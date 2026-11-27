@@ -227,6 +227,53 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// What `VICTORY_WAVE_WIDE` asks for (the wave-wide form in [`emit`]):
+/// - unset or `0`: off, except for the programs `VICTORY_WAVE_WIDE_ONLY` names.
+/// - `1`: the wave-wide form for every program, in the approximate phase
+///   (before the local-waves forms).
+/// - `last`: the same form, but only after every other form has left the
+///   program refused, so a program another form takes keeps that form.
+/// - `multi`: as `last`, and a thread group of several whole console waves
+///   may take it: each console wave's two host waves meet on their own
+///   (`lower::with_pair_meetings`) instead of the whole group meeting, as
+///   the console lets each console wave take its branches its own way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaveWide {
+    Off,
+    First,
+    Last,
+    Multi,
+}
+
+/// `VICTORY_WAVE_WIDE`'s value; [`WaveWide::Off`] when unset or unreadable.
+/// Pure, for testing.
+fn parse_wave_wide(value: Option<&str>) -> WaveWide {
+    match value.map(str::trim) {
+        Some("1") => WaveWide::First,
+        Some("last") => WaveWide::Last,
+        Some("multi") => WaveWide::Multi,
+        _ => WaveWide::Off,
+    }
+}
+
+/// [`parse_wave_wide`] of the run's switch.
+fn wave_wide() -> WaveWide {
+    static MODE: std::sync::OnceLock<WaveWide> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_wave_wide(std::env::var("VICTORY_WAVE_WIDE").ok().as_deref()))
+}
+
+/// What the wave-wide form does for a program: `(attempt now, attempt last, groups allowed)`,
+/// from the switch and whether `VICTORY_WAVE_WIDE_ONLY` names the program. Pure, for testing.
+fn wave_wide_plan(mode: WaveWide, named: bool) -> (bool, bool, bool) {
+    let multi = mode == WaveWide::Multi;
+    let last = mode == WaveWide::Last || multi;
+    (
+        mode == WaveWide::First || multi || named,
+        last,
+        last || named,
+    )
+}
+
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
@@ -438,12 +485,18 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
+        // Off unless asked for (`VICTORY_WAVE_WIDE=1`/`multi`), for a console wave run as two
+        // host waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1") || WIDE_HERE.get();
+        // (`=last`: only the programs every other form below leaves at 64 lanes, which a
+        // 32-lane host refuses outright, so the programs the approximate forms already take
+        // keep their barrier-free form. A group of several whole console waves may take the
+        // form too, each console wave's host waves meeting on their own
+        // (`lower::with_pair_meetings`): the console lets the waves of a group take their
+        // branches their own way.)
+        let (wide_on, wide_last, groups) = wave_wide_plan(wave_wide(), WIDE_HERE.get());
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -473,7 +526,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
+                        let again = widen(c, native, base, why, groups);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -525,6 +578,25 @@ pub fn emit(
                 }
             }
         }
+        if wide_last {
+            // Last of all (`VICTORY_WAVE_WIDE=last`/`multi`): the same form, for the programs
+            // every other form above leaves at 64 lanes (refused on a 32-lane host).
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, groups);
+                report("wave-wide branches (last)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -535,7 +607,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -564,14 +636,17 @@ pub fn emit(
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// it translates or a branch cannot be widened. Where a thread group is several console
+/// waves (`groups`, whole waves only), those decide differently and a group barrier inside
+/// such a branch would wait for threads that never come: the host waves of each console wave
+/// meet on their own there ([`lower::with_pair_meetings`]). From VIctory-NVIDIA
+/// (trustno1-coder/VIctory-NVIDIA) 4f4970974f.
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
+    groups: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -581,6 +656,7 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -589,13 +665,21 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    // (several console waves to a group, each two host waves)
+    let pairs = native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = if pairs {
+            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+        } else {
+            emit_program(c, native, p, &st, &io, &res)
+        };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -608,7 +692,8 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around(&st, &needs)
+        let around = || lower::branches_around(&st, &needs);
+        let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -833,6 +918,31 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), all);
+    }
+
+    #[test]
+    fn the_wave_wide_plan_follows_the_switch_and_the_named_programs() {
+        use super::WaveWide::*;
+        // (attempt now, attempt last, groups of several console waves allowed)
+        assert_eq!(super::wave_wide_plan(Off, false), (false, false, false));
+        assert_eq!(super::wave_wide_plan(Off, true), (true, false, true));
+        assert_eq!(super::wave_wide_plan(First, false), (true, false, false));
+        assert_eq!(super::wave_wide_plan(Last, false), (false, true, true));
+        assert_eq!(super::wave_wide_plan(Multi, false), (true, true, true));
+        assert_eq!(super::wave_wide_plan(First, true), (true, false, true));
+    }
+
+    #[test]
+    fn the_wave_wide_switch_parses_its_values() {
+        use super::WaveWide;
+        assert_eq!(super::parse_wave_wide(None), WaveWide::Off);
+        assert_eq!(super::parse_wave_wide(Some("1")), WaveWide::First);
+        assert_eq!(super::parse_wave_wide(Some(" 1 ")), WaveWide::First);
+        assert_eq!(super::parse_wave_wide(Some("last")), WaveWide::Last);
+        assert_eq!(super::parse_wave_wide(Some(" multi ")), WaveWide::Multi);
+        for off in ["", "0", "2", "LAST", "on"] {
+            assert_eq!(super::parse_wave_wide(Some(off)), WaveWide::Off, "{off:?}");
+        }
     }
 
     #[test]
