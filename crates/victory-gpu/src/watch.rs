@@ -1893,8 +1893,10 @@ pub(crate) fn clean_blocks(at: usize, len: usize) -> bool {
 /// bits alone would not show it to a copy whose own last asking is older.
 pub(crate) fn written_since(start: usize, end: usize, since: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    j.written.range(first..last).any(|(_, &written)| written > since)
+    // Renderer port #7: the notes live in parts (each under its own lock);
+    // `Notes::range` reads them a part at a time.
+    let j = journal();
+    j.notes.range(first, last).iter().any(|&(_, written)| written > since)
 }
 
 /// Whether a texture's staging buffer still holds what its title memory
