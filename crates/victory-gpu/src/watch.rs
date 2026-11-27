@@ -1772,6 +1772,25 @@ fn guard_bits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BITS").is_some_and(|v| v == "1"))
 }
 
+/// Whether [`CLEAN_BITS`] are kept (and read): with [`guard_bits`], or with
+/// the bindless fast path (`VICTORY_BINDLESS_FAST=1`, [`crate::texture`]),
+/// which reads them to skip textures nothing wrote (Marvisak/VIctory
+/// #3484's cached dirty bit, here the guards' own clean bits).
+fn clean_bits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if BITS_IN_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    *ON.get_or_init(|| guard_bits() || crate::texture::bindless_fast())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`clean_bits`] for this thread's test, whose bits stand alone.
+    static BITS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// One bit per block of the process's address space, in 4 GiB pieces made
 /// when first set and never freed.
 struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
@@ -1856,6 +1875,35 @@ pub(crate) fn bits_line(frames: f64) {
     }
     let answered = BITS_ANSWERED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     tracing::info!("guarded askings answered all clean by their bits, per frame (VICTORY_GUARD_BITS=1): {answered:.0}");
+}
+
+/// Whether every 64 KiB block of `[at, at + len)` is guarded and clean
+/// ([`clean_bits`]): nothing wrote any of them since the guards last took
+/// them. A block is set only once it is read-only by our hand and noted
+/// clean, and cleared before it is made writable, forgotten or remapped,
+/// so a set bit is what `guard`'s all-clean answer is: the invariant
+/// `crate::texture`'s fast path relies on.
+pub(crate) fn clean_blocks(at: usize, len: usize) -> bool {
+    len != 0 && clean_bits() && CLEAN_BITS.all(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK))
+}
+
+/// Whether any page of `[start, end)` was reported written at an asking
+/// after `since` (an asking number, as [`writes`] returns). This is the
+/// journal's word for a write another asking found and noted: the clean
+/// bits alone would not show it to a copy whose own last asking is older.
+pub(crate) fn written_since(start: usize, end: usize, since: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    j.written.range(first..last).any(|(_, &written)| written > since)
+}
+
+/// Whether a texture's staging buffer still holds what its title memory
+/// holds: every block of it is guarded and clean, and no asking after
+/// `asked` (the staging's last one, which took every write it found) has
+/// reported a write in the range. A write racing this check is found at
+/// the next refresh, as one racing an asking.
+pub(crate) fn texture_unchanged(at: usize, len: usize, asked: u64) -> bool {
+    asked != 0 && clean_blocks(at, len) && !written_since(at, at.saturating_add(len), asked)
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -1944,7 +1992,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
-                if guard_bits() {
+                if clean_bits() {
                     CLEAN_BITS.set(block, block + 1);
                 }
             } else if g.rests(block, rest) {
@@ -2105,7 +2153,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
-        if guard_bits() {
+        if clean_bits() {
             CLEAN_BITS.set(from, to);
         }
         if seen_views() || view_known() {
@@ -3206,6 +3254,80 @@ pub(crate) mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// VICTORY_BINDLESS_FAST: a texture's clean blocks stand for "nothing
+    /// wrote it since its last check", and a write within the window is
+    /// never skipped: the bits clear at once, and the asking that took it
+    /// leaves a journal number newer than the check's, so the fast path
+    /// holds until the texture is checked again.
+    #[test]
+    fn a_written_texture_is_not_skipped_as_clean() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        BITS_IN_TEST.set(true);
+        assert!(clean_bits(), "the test's clean bits are kept");
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize
+        };
+        assert_ne!(view, 0);
+        let (start, end) = (view, view + SIZE);
+        // The first asking takes both blocks (nothing was clean yet).
+        let (asked, written) = writes(start, end, true).expect("guarded");
+        assert_eq!(written.len(), 2);
+        assert!(clean_blocks(start, SIZE), "the asking left both blocks clean");
+        assert!(texture_unchanged(start, SIZE, asked), "unchanged after the take");
+        assert!(!texture_unchanged(start, SIZE, 0), "never taken: not skipped");
+        // A write within the window: the block faults, is opened and is no
+        // longer clean; the next asking reports it at a newer number.
+        // SAFETY: our mapped view.
+        unsafe { (start as *mut u8).write_volatile(0x5a) };
+        assert!(!clean_blocks(start, SIZE), "a written block is not clean");
+        assert!(!texture_unchanged(start, SIZE, asked), "a written texture is not skipped");
+        let (newer, written) = writes(start, end, true).expect("guarded");
+        assert!(newer > asked);
+        assert_eq!(written.iter().filter(|&&(_, w)| w == newer).count(), 1, "the written block");
+        assert!(clean_blocks(start, SIZE), "taken again: clean");
+        assert!(
+            !texture_unchanged(start, SIZE, asked),
+            "the write is newer than the texture's last check: not skipped until it is taken"
+        );
+        assert!(texture_unchanged(start, SIZE, newer), "taken at the newer asking");
+        // SAFETY: our view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: start as *mut _ });
+        }
+        // Forget the blocks (as the other guard tests do through
+        // `title_memory_remapped`, without its global remapping count) and
+        // the journal's word of our write: a later test given this address
+        // starts clean.
+        {
+            let mut g = guards();
+            let blocks = start / BLOCK..(start + SIZE) / BLOCK;
+            for block in blocks.clone() {
+                g.protected.remove(&block);
+                g.clean.remove(&block);
+                g.views.remove(&block);
+            }
+            CLEAN_BITS.clear(blocks.start, blocks.end);
+        }
+        JOURNAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .written
+            .retain(|&page, _| page < start / PAGE || page >= (start + SIZE) / PAGE);
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

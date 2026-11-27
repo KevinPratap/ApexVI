@@ -672,6 +672,13 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    // The list's first look at it answers first: a texture hundreds of
+    // draws sample this list takes the host-written set's lock once, not
+    // once a draw (Marvisak/VIctory #3484 keeps a cached bit where the
+    // scan would take it).
+    if !list.first_use(resource as usize) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -679,7 +686,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written || !list.first_use(resource as usize) {
+    if host_written {
         return;
     }
     let Some(staging) = staging(resource, texture) else {
@@ -994,14 +1001,47 @@ impl Staging {
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
-    /// since the last time (and is mapped at all).
+    /// since the last time (and is mapped at all). With [`bindless_fast`],
+    /// a staging buffer the guards all say is clean, and that no later
+    /// asking reported a write of, is left alone without the check
+    /// (Marvisak/VIctory #3484).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let read = self.refresh_now();
+        let read = if bindless_fast() {
+            if self.unchanged() {
+                CLEAN_SKIPS[0].fetch_add(1, Relaxed);
+                0
+            } else {
+                CLEAN_SKIPS[1].fetch_add(1, Relaxed);
+                self.refresh_now()
+            }
+        } else {
+            self.refresh_now()
+        };
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// Whether this staging buffer still holds its title memory: nothing
+    /// has been written to a block of it since the guards took them clean,
+    /// and no asking after its last one (`last.asked`, which took every
+    /// write it found) reported a write in its range. Taken under the same
+    /// lock as a refresh, so none of it is under way.
+    ///
+    /// A block's clean bit is set only when a guard finds it unwritten and
+    /// makes it read-only, and cleared before it is made writable, mapped
+    /// anew or forgotten; a write faults and clears it. A write another
+    /// asking took and re-guarded (its journal number newer than
+    /// `last.asked`) is not skipped either.
+    fn unchanged(&self) -> bool {
+        let size = self.layout.size as usize;
+        let start = self.memory as usize;
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.asked != 0
+            && !self.dirty.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::watch::texture_unchanged(start, size, last.asked)
     }
 
     /// Returns the bytes of title memory read.
@@ -1288,6 +1328,22 @@ pub(crate) fn texture_changing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CHANGING").is_some_and(|v| v == "1"))
 }
+
+/// Whether a staging buffer with nothing written to its memory since it
+/// was last taken skips its check at submission (`VICTORY_BINDLESS_FAST=1`;
+/// off by default). Ported from Marvisak/VIctory #3484 (Desamodeth): the
+/// cached dirty bit it keeps per viewed texture is here the guards' clean
+/// bits ([`crate::watch::clean_blocks`], maintained by this switch too),
+/// with the write journal for a write another asking already took.
+pub(crate) fn bindless_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BINDLESS_FAST").is_some_and(|v| v == "1"))
+}
+
+/// With [`bindless_fast`], since the last frame line: refreshes skipped as
+/// unchanged, and those that checked anew.
+pub(crate) static CLEAN_SKIPS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end

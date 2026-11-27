@@ -7679,8 +7679,12 @@ struct Batch {
     /// brought up to date in this submission that no step of ours has
     /// written since.
     current: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// Staging buffers (by address) refreshed since the last title write.
-    textures: std::collections::HashSet<usize>,
+    /// Staging buffers (by address) refreshed since the last title write:
+    /// up to eight in a plain list, and a set beyond that (most
+    /// submissions have a handful, and a set's first insert allocates;
+    /// Marvisak/VIctory #3484 keeps its per-submission set the same way).
+    textures: Vec<usize>,
+    textures_set: Option<std::collections::HashSet<usize>>,
     /// Staged textures queued for parallel refresh ([`parallel_refresh`]).
     due_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
@@ -7765,14 +7769,39 @@ impl Batch {
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        /// Textures a submission may have before its set is worth the allocation.
+        const FEW: usize = 8;
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        if let Some(set) = self.textures_set.as_mut() {
+            return set.insert(key);
+        }
+        if self.textures.contains(&key) {
+            return false;
+        }
+        if self.textures.len() < FEW {
+            self.textures.push(key);
+            return true;
+        }
+        let mut set: std::collections::HashSet<usize> = std::mem::take(&mut self.textures).into_iter().collect();
+        let new = set.insert(key);
+        self.textures_set = Some(set);
+        new
+    }
+
+    /// The textures checked in this submission are checked again after a
+    /// step that writes title memory (the set, if any, is kept).
+    fn textures_changed(&mut self) {
+        self.textures.clear();
+        if let Some(set) = self.textures_set.as_mut() {
+            set.clear();
+        }
     }
 
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
-        self.textures.clear();
+        self.textures_changed();
         // Where it writes is not known: no copy counts as up to date.
         self.current.clear();
     }
@@ -7783,7 +7812,7 @@ impl Batch {
     /// beside them stays so.
     fn title_wrote(&mut self, at: usize, len: usize) {
         self.flush();
-        self.textures.clear();
+        self.textures_changed();
         let end = at + len;
         self.current.retain(|_, entry| {
             let (from, to) = (entry.1, entry.2);
@@ -8615,6 +8644,13 @@ impl Meter {
         crate::watch::rest_line(frames);
         crate::watch::bits_line(frames);
         crate::watch::port_journal_line(frames);
+        if crate::texture::bindless_fast() {
+            let [skipped, checked] =
+                [0, 1].map(|i| crate::texture::CLEAN_SKIPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!(
+                "texture checks skipped as unchanged (VICTORY_BINDLESS_FAST=1): {skipped:.1} a frame, {checked:.1} checked anew"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         if prep_split_configured() {
             static WAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -9621,6 +9657,37 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_textures {
+    use super::Batch;
+    use std::sync::Arc;
+
+    /// A submission's textures are kept in a plain list up to eight, and
+    /// repeats are found there as in the set; past eight it is a set, and
+    /// a title write empties whichever is in use.
+    #[test]
+    fn textures_are_kept_without_a_set_until_eight() {
+        let mut batch = Batch::default();
+        let items: Vec<Arc<u8>> = (0..10).map(Arc::new).collect();
+        for (i, item) in items.iter().enumerate().take(8) {
+            assert!(batch.texture_due(item), "first look {i}");
+        }
+        for item in items.iter().take(8) {
+            assert!(!batch.texture_due(item), "a repeat in the list");
+        }
+        assert!(batch.textures_set.is_none(), "no set for eight");
+        for (i, item) in items.iter().enumerate().skip(8) {
+            assert!(batch.texture_due(item), "first look {i}");
+        }
+        assert!(batch.textures_set.is_some(), "a set past eight");
+        assert!(!batch.texture_due(&items[9]), "a repeat in the set");
+        assert!(!batch.texture_due(&items[0]), "the list's entries are in the set");
+        batch.textures_changed();
+        assert!(batch.texture_due(&items[0]), "taken again after a write");
+        assert!(!batch.texture_due(&items[0]));
     }
 }
 
