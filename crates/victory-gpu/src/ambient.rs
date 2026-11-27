@@ -239,7 +239,7 @@ fn shade() -> [f32; 4] {
     }
     static SET: OnceLock<[f32; 4]> = OnceLock::new();
     *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6, 0.1, 0.45];
+        let mut shade = [0.6, 0.6, 0.1, 0.45];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
             if let Ok(v) = v.trim().parse() {
@@ -862,7 +862,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
     // A least: creases darken the light around, they do not blacken it.
-    open = max(open, 0.35);
+    open = max(open, 0.5);
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
