@@ -3325,11 +3325,16 @@ pub(crate) mod tests {
             }
             CLEAN_BITS.clear(blocks.start, blocks.end);
         }
-        JOURNAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .written
-            .retain(|&page, _| page < start / PAGE || page >= (start + SIZE) / PAGE);
+        // Forget the journal's notes of our pages (renderer port #7 keeps
+        // them in parts; the test clears the pages it used).
+        {
+            let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+            for page in start / PAGE..(start + SIZE) / PAGE {
+                let shard = j.notes.shard_mut(page);
+                shard.written.remove(&page);
+                shard.pieces.remove(&page);
+            }
+        }
     }
 
     /// A kernel read into a guarded view block fails; opened first, it
