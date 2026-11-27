@@ -76,6 +76,13 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Per title slot, whether [`HostHeap::textures`] holds an entry for it:
+    /// one dense array read without the queue's lock, so a slot that
+    /// becomes a buffer view (nearly every changed slot) and was never a
+    /// texture view does not take the lock and the tree to find nothing
+    /// (`VICTORY_SYNC_CENSUS=1`; empty otherwise). Written only under the
+    /// queue's lock, beside every entry made or taken out.
+    queued: Vec<std::sync::atomic::AtomicBool>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -187,6 +194,84 @@ pub(crate) fn levels_waiting(start: u64) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::host::moment());
 }
 
+/// What each slot holds, by slot index, in pages of [`SlotPages::PAGE`]
+/// entries made when a slot in them is first set: one access per slot,
+/// where a map of the title's hundreds of thousands of slots missed the
+/// caches on every probe, and nothing for pages no slot is set in
+/// (Marvisak/VIctory #3522, KainanP, for the changed-slot view census).
+/// Used by the census only (`VICTORY_SYNC_CENSUS=1`).
+struct SlotPages<T> {
+    pages: Vec<Option<Box<[Option<T>]>>>,
+}
+
+impl<T> Default for SlotPages<T> {
+    fn default() -> Self {
+        Self { pages: Vec::new() }
+    }
+}
+
+impl<T> SlotPages<T> {
+    const PAGE: usize = 1024;
+
+    /// The page `index` is in and its place there.
+    fn place(index: u32) -> (usize, usize) {
+        (index as usize / Self::PAGE, index as usize % Self::PAGE)
+    }
+
+    fn get(&self, index: u32) -> Option<&T> {
+        let (page, at) = Self::place(index);
+        self.pages.get(page)?.as_ref()?[at].as_ref()
+    }
+
+    fn get_mut(&mut self, index: u32) -> Option<&mut T> {
+        let (page, at) = Self::place(index);
+        self.pages.get_mut(page)?.as_mut()?[at].as_mut()
+    }
+
+    /// Slot `index` now holds `value`: what it held before.
+    fn insert(&mut self, index: u32, value: T) -> Option<T> {
+        let (page, at) = Self::place(index);
+        if self.pages.len() <= page {
+            self.pages.resize_with(page + 1, || None);
+        }
+        let page = self.pages[page].get_or_insert_with(|| {
+            std::iter::repeat_with(|| None).take(Self::PAGE).collect::<Vec<_>>().into_boxed_slice()
+        });
+        page[at].replace(value)
+    }
+
+    /// Slot `index` holds nothing now: what it held before.
+    fn remove(&mut self, index: u32) -> Option<T> {
+        let (page, at) = Self::place(index);
+        self.pages.get_mut(page)?.as_mut()?[at].take()
+    }
+
+    /// The slots set now, lowest first.
+    fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
+        self.pages.iter().enumerate().filter_map(|(page, slots)| Some((page, slots.as_ref()?))).flat_map(
+            |(page, slots)| {
+                slots.iter().enumerate().filter_map(move |(at, value)| {
+                    value.as_ref().map(|value| (((page * Self::PAGE + at) as u32), value))
+                })
+            },
+        )
+    }
+}
+
+/// One slot's entry in the dense census ([`Spans::seen`]): the start of the
+/// placed texture view it holds, and the level that view starts at.
+#[derive(Clone, Copy)]
+struct SlotSeen {
+    start: u64,
+    first: u32,
+}
+
+/// No start yet: a slot whose view's level was noted but whose span was not
+/// (a view that ends where it starts).
+const NO_START: u64 = u64::MAX;
+/// No level noted yet.
+const NO_LEVEL: u32 = u32::MAX;
+
 /// Title memory by the placed texture views that describe it: per span of
 /// memory (its start, its end at full size) the title slots holding a
 /// view of a texture that takes exactly that span. A console title need
@@ -208,9 +293,15 @@ pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    /// The slots by the span they view, as before (`VICTORY_SYNC_CENSUS`
+    /// off).
     by_slot: std::collections::HashMap<u32, u64>,
-    /// The level each slot's view starts at ([`Spans::shows`]).
+    /// The level each slot's view starts at ([`Spans::shows`]), as before.
     first: std::collections::HashMap<u32, u32>,
+    /// `by_slot` and `first` as one dense array of pages
+    /// (`VICTORY_SYNC_CENSUS=1`): one access per changed slot instead of two
+    /// hash probes, and less memory once most slots are set.
+    seen: SlotPages<SlotSeen>,
     /// The bytes a placed texture takes, by resource description: worked
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
@@ -276,7 +367,7 @@ impl Spans {
     /// [`Rule::Never`], a view that clashes with other spans is left out.
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
         let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end);
-        if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
+        if self.start_of(index) == Some(start) && same(self.by_start.get(&start)) {
             return Vec::new();
         }
         self.forget(index);
@@ -318,24 +409,84 @@ impl Spans {
                     );
                 }
                 for slot in slots {
-                    self.by_slot.remove(&slot);
+                    self.slot_gone(slot);
                     stale.push(slot);
                 }
             }
         }
         self.by_start.entry(start).or_insert_with(|| (end, Default::default())).1.insert(index);
-        self.by_slot.insert(index, start);
+        self.slot_started(index, start);
         stale
+    }
+
+    /// The start of the placed texture view slot `index` holds, if any.
+    fn start_of(&self, index: u32) -> Option<u64> {
+        if sync_census() {
+            self.seen.get(index).map(|seen| seen.start).filter(|&start| start != NO_START)
+        } else {
+            self.by_slot.get(&index).copied()
+        }
+    }
+
+    /// Slot `index` now views the texture at `start` (`by_slot.insert`).
+    fn slot_started(&mut self, index: u32, start: u64) {
+        if sync_census() {
+            match self.seen.get_mut(index) {
+                Some(seen) => seen.start = start,
+                None => {
+                    self.seen.insert(index, SlotSeen { start, first: NO_LEVEL });
+                }
+            }
+        } else {
+            self.by_slot.insert(index, start);
+        }
+    }
+
+    /// Slot `index` holds no placed texture view any more: out of the slot
+    /// table, its level with it (as `by_slot.remove` did to the start).
+    fn slot_gone(&mut self, index: u32) {
+        if sync_census() {
+            self.seen.remove(index);
+        } else {
+            self.by_slot.remove(&index);
+        }
     }
 
     /// The view in slot `index` starts at level `first` of its texture.
     fn shows(&mut self, index: u32, first: u32) {
-        self.first.insert(index, first);
+        if sync_census() {
+            match self.seen.get_mut(index) {
+                Some(seen) => seen.first = first,
+                None => {
+                    self.seen.insert(index, SlotSeen { start: NO_START, first });
+                }
+            }
+        } else {
+            self.first.insert(index, first);
+        }
     }
 
     /// The lowest level a view of the texture at `start` starts at.
     fn first_viewed(&self, start: u64) -> Option<u32> {
-        self.by_start.get(&start)?.1.iter().filter_map(|slot| self.first.get(slot)).min().copied()
+        let slots = &self.by_start.get(&start)?.1;
+        if sync_census() {
+            slots
+                .iter()
+                .filter_map(|slot| self.seen.get(*slot).map(|seen| seen.first))
+                .filter(|&first| first != NO_LEVEL)
+                .min()
+        } else {
+            slots.iter().filter_map(|slot| self.first.get(slot).copied()).min()
+        }
+    }
+
+    /// The slots holding a placed texture view now (the maps' `by_slot`).
+    fn slots(&self) -> Vec<u32> {
+        if sync_census() {
+            self.seen.iter().filter(|(_, seen)| seen.start != NO_START).map(|(index, _)| index).collect()
+        } else {
+            self.by_slot.keys().copied().collect()
+        }
     }
 
     /// The first span that starts inside `[start, end)` past the first
@@ -351,8 +502,13 @@ impl Spans {
 
     /// Slot `index` holds no placed texture view any more.
     fn forget(&mut self, index: u32) {
-        self.first.remove(&index);
-        let Some(start) = self.by_slot.remove(&index) else {
+        let start = if sync_census() {
+            self.seen.remove(index).map(|seen| seen.start).filter(|&start| start != NO_START)
+        } else {
+            self.first.remove(&index);
+            self.by_slot.remove(&index)
+        };
+        let Some(start) = start else {
             return;
         };
         if let Some(span) = self.by_start.get_mut(&start) {
@@ -637,9 +793,14 @@ impl TextureQueue {
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
-    fn done(&mut self, index: u32, write: u64) {
+    /// True if it was taken out (the write the pass was handed, not a
+    /// newer one).
+    fn done(&mut self, index: u32, write: u64) -> bool {
         if self.same(index, write).is_some() {
             self.slots.remove(&index);
+            true
+        } else {
+            false
         }
     }
 
@@ -1009,6 +1170,11 @@ impl HostHeap {
             buffers: Mutex::default(),
             changed: Mutex::default(),
             textures: Mutex::default(),
+            queued: if sync_census() {
+                (0..count + extra).map(|_| std::sync::atomic::AtomicBool::new(false)).collect()
+            } else {
+                Vec::new()
+            },
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -1199,7 +1365,11 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         match again {
             Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
-            None => textures.done(index, write),
+            None => {
+                if textures.done(index, write) {
+                    self.set_queued(index, false);
+                }
+            }
         }
     }
 
@@ -1271,7 +1441,7 @@ impl HostHeap {
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             if all {
-                placed.by_slot.keys().copied().collect()
+                placed.slots()
             } else {
                 ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
             }
@@ -1285,6 +1455,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
+            self.set_queued(slot, true);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -1334,6 +1505,7 @@ impl HostHeap {
         }
         for &slot in &slots {
             textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+            self.set_queued(slot, true);
         }
         [held, slots.len(), slots.len()]
     }
@@ -1420,6 +1592,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
+            self.set_queued(slot, true);
         }
         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
         slots.len()
@@ -1497,6 +1670,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for slot in slots {
             textures.written(slot, frame, 0, false);
+            self.set_queued(slot, true);
         }
         remade
     }
@@ -1543,6 +1717,20 @@ impl HostHeap {
         self.tabled_in(index, read, crate::frame::current());
     }
 
+    /// Whether [`HostHeap::textures`] holds an entry for title slot `index`,
+    /// from the dense per-slot flag: no lock (`VICTORY_SYNC_CENSUS=1`; the
+    /// flag is `false` everywhere when it is off).
+    fn queued(&self, index: u32) -> bool {
+        self.queued.get(index as usize).is_some_and(|q| q.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`HostHeap::queued`] says `on` from now.
+    fn set_queued(&self, index: u32, on: bool) {
+        if let Some(q) = self.queued.get(index as usize) {
+            q.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
     fn tabled_in(&self, index: u32, read: bool, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1565,6 +1753,7 @@ impl HostHeap {
                 if textures.slots.remove(&index).is_some() {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
+                self.set_queued(index, false);
             }
         }
     }
@@ -1597,7 +1786,6 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1605,10 +1793,23 @@ impl HostHeap {
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
-        } else {
-            textures.remove(index);
+            self.textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .written(index, frame, due, seen);
+            self.set_queued(index, true);
+            return;
         }
+        // The census's per-slot flag: a slot that was never queued (nearly
+        // every buffer view mirrored) has nothing to take out, and skips
+        // the queue's lock and tree (VICTORY_SYNC_CENSUS=1; Marvisak #3522
+        // put what each slot views in pages for the same reason).
+        if sync_census() && !self.queued.is_empty() && !self.queued(index) {
+            CENSUS_UNQUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).remove(index);
+        self.set_queued(index, false);
     }
 
     /// The title slots that hold buffer views.
@@ -1693,6 +1894,7 @@ impl HostHeap {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &slot in &stale {
                 textures.remove(slot);
+                self.set_queued(slot, false);
             }
         }
         let stride = view.and_then(view_stride);
@@ -1763,10 +1965,28 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
+            // A slot given a view of the resource it holds still holds it:
+            // most buffer views of a frame sit on a few host copies, so
+            // nothing is retired, the retired list's lock (one for every
+            // thread) is left alone, and no reference is taken until the
+            // slot changes ([`sync_census`], Marvisak/VIctory #3522).
+            let same = sync_census()
+                && match (slot.as_ref(), resource.as_ref()) {
+                    (Some(old), Some(new)) => {
+                        windows::core::Interface::as_raw(old) == windows::core::Interface::as_raw(new)
+                    }
+                    _ => false,
+                };
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
+                if same {
+                    CENSUS_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    #[cfg(test)]
+                    tests::RETIRES.with(|n| n.set(n.get() + 1));
+                    crate::host::retire(old);
+                }
             }
         }
     }
@@ -2458,6 +2678,55 @@ fn sync_tables() -> bool {
 /// Since the last frame line: slots on changed heap pages that
 /// [`HostHeap::mirror_copied`] left to their draws (tables' slots).
 pub(crate) static COPIED_TABLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a changed slot's view census takes the dense form
+/// (`VICTORY_SYNC_CENSUS=1`; off by default, the census as it was):
+/// - what each slot views is kept in pages indexed by slot
+///   ([`SlotPages`]) instead of maps, one access where a map probed;
+/// - a slot given a view of the resource it already holds keeps it: no
+///   retire, and the retired list's lock (one for every thread) is left
+///   alone ([`HostHeap::keep`]);
+/// - a slot that becomes a buffer view is taken out of the texture queue
+///   without its lock when a dense per-slot flag says it was never in it
+///   ([`HostHeap::queue_texture`]).
+///
+/// Port of Marvisak/VIctory #3522 (KainanP): that census's `Viewed::set`
+/// was replaced with pages of 1024 entries, its range counts took one
+/// lookup each, and `HostHeap::keep` stopped retiring a resource the slot
+/// holds again. Measured there on an RTX 4060 Laptop: a changed slot's
+/// mirror cost ~0.94 us -> ~0.70 us (-25%) in the 9.5k-changed-slot
+/// shape, and -41% at 85k. Ours mirrors 12,000-14,000 changed records a
+/// frame (`sync_heaps`, ~15 ms in the batch18 profile, ~11% of prep in
+/// batch26).
+pub(crate) fn sync_census() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::CENSUS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_CENSUS").is_some_and(|v| v == "1"));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if on {
+            tracing::info!(
+                "the changed-slot view census is dense (VICTORY_SYNC_CENSUS=1): slots by index in pages, \
+                 a slot's resource not retired when it holds it again, buffer views that were never \
+                 queued leaving the texture queue without its lock (Marvisak/VIctory #3522)"
+            );
+        }
+    });
+    on
+}
+
+/// Since the last frame line: changed slots given a host view of the
+/// resource they already held, whose old reference was not retired
+/// (`VICTORY_SYNC_CENSUS=1`; [`HostHeap::keep`]).
+pub(crate) static CENSUS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the last frame line: changed slots made into buffer views that
+/// were not in the texture queue, which the census's per-slot flag found
+/// without its lock (`VICTORY_SYNC_CENSUS=1`; [`HostHeap::queue_texture`]).
+pub(crate) static CENSUS_UNQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A 64-bit fingerprint of a descriptor record's bytes (16 or 32 of them):
 /// equal records give equal prints, and two different records the same
@@ -3556,6 +3825,28 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// The census switch of this test thread ([`sync_census`]); `None`:
+        /// the environment's (off).
+        pub(super) static CENSUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// Resources [`HostHeap::keep`] retired on this test thread.
+        pub(super) static RETIRES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Runs `f` with the census switch `on` ([`sync_census`]), and puts the
+    /// thread's switch back after it.
+    fn with_census<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CENSUS.with(|census| census.set(self.0));
+            }
+        }
+        let old = CENSUS.with(|census| census.replace(Some(on)));
+        let _reset = Reset(old);
+        f()
+    }
+
     /// VICTORY_SHOW_AFTER: a title slot's record key as `mirror` keys it,
     /// none for a slot without a view of ours; a flip waits for its
     /// submission, and one whose slot no longer holds its record (or whose
@@ -4138,6 +4429,211 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// Slots are set, replaced, cleared and iterated by index across pages,
+    /// including a far slot that does not make the pages before it.
+    #[test]
+    fn slot_pages_hold_each_index_across_pages() {
+        let mut pages: SlotPages<u32> = SlotPages::default();
+        assert_eq!(pages.get(5), None, "nothing set yet");
+        assert_eq!(pages.insert(1023, 1), None);
+        assert_eq!(pages.insert(1024, 2), None);
+        assert_eq!(pages.insert(1 << 20, 3), None);
+        assert_eq!(pages.insert(1023, 4), Some(1), "replaced: the old one back");
+        assert_eq!((pages.get(1023), pages.get(1024), pages.get(1 << 20)), (Some(&4), Some(&2), Some(&3)));
+        assert_eq!(pages.get(1022), None);
+        assert_eq!(pages.iter().map(|(index, _)| index).collect::<Vec<_>>(), [1023, 1024, 1 << 20]);
+        assert_eq!(pages.remove(1 << 20), Some(3));
+        assert_eq!(pages.remove(1 << 20), None);
+        assert_eq!(pages.remove(1 << 21), None);
+        assert_eq!(pages.iter().count(), 2);
+        assert_eq!(pages.insert(1 << 20, 5), None, "a page used again after it went");
+        assert_eq!(pages.get(1 << 20), Some(&5));
+        assert_eq!(pages.remove(1023), Some(4));
+        assert_eq!(pages.iter().map(|(index, _)| index).collect::<Vec<_>>(), [1024, 1 << 20]);
+    }
+
+    /// The switch selects the dense slot tables: off, the maps fill; on, the
+    /// pages do (the negative gate: a switch that does not reach the slot
+    /// tables fails here).
+    #[test]
+    fn the_switch_selects_the_census_path() {
+        let at = 0x7_0000_0000u64;
+        with_census(false, || {
+            let mut spans = Spans::default();
+            assert!(spans.note(1, at, at + 0x1000, true).is_empty());
+            spans.shows(1, 0);
+            assert_eq!(spans.by_slot.get(&1), Some(&at));
+            assert_eq!(spans.first.get(&1), Some(&0));
+            assert_eq!(spans.seen.iter().count(), 0, "the pages stay empty");
+            assert_eq!(spans.start_of(1), Some(at));
+            assert_eq!(spans.first_viewed(at), Some(0));
+            spans.forget(1);
+            assert!(spans.by_slot.is_empty() && spans.first.is_empty());
+            assert_eq!(spans.seen.iter().count(), 0);
+        });
+        with_census(true, || {
+            let mut spans = Spans::default();
+            assert!(spans.note(1, at, at + 0x1000, true).is_empty());
+            spans.shows(1, 0);
+            assert!(spans.by_slot.is_empty() && spans.first.is_empty(), "the maps stay empty");
+            assert_eq!(spans.seen.iter().count(), 1);
+            assert_eq!(spans.start_of(1), Some(at));
+            assert_eq!(spans.first_viewed(at), Some(0));
+            assert_eq!(spans.slots(), [1]);
+            spans.forget(1);
+            assert_eq!(spans.seen.iter().count(), 0);
+        });
+    }
+
+    /// A run of span notes, a replaced view, stale neighbours and packed
+    /// neighbours answers the same from the dense census as from the maps.
+    #[test]
+    fn the_census_answers_as_the_maps_did() {
+        let run = || {
+            let mut spans = Spans::default();
+            let at = 0x7_0000_0000u64;
+            let mut out: Vec<Vec<u32>> = Vec::new();
+            let sorted_slots = |spans: &Spans| {
+                let mut slots = spans.slots();
+                slots.sort_unstable();
+                slots
+            };
+            out.push(spans.note(1, at, at + 0x2c000, true));
+            out.push(spans.note(2, at + 0x2000, at + 0x2e000, true));
+            out.push(spans.note(3, at, at + 0xb000, true));
+            spans.shows(3, 2);
+            spans.shows(1, 0);
+            out.push(spans.slots_in(0, u64::MAX));
+            out.push(spans.slots_holding(at, at + 0x10000));
+            out.push(spans.slots_at(at));
+            out.push(sorted_slots(&spans));
+            out.push(spans.first_viewed(at).into_iter().collect());
+            // Another length from the same start: slot 1 is stale.
+            out.push(spans.note(4, at + 0x800, at + 0x1800, true));
+            // The same view again: nothing changes.
+            out.push(spans.note(1, at, at + 0x2c000, true));
+            // A slot moved inside the first one's held levels.
+            out.push(spans.note(4, at + 0x1000, at + 0x2000, true));
+            out.push(spans.slots_in(0, u64::MAX));
+            spans.forget(1);
+            spans.forget(2);
+            out.push(sorted_slots(&spans));
+            out.push(spans.slots_holding(at, at + 0x10000));
+            out.push(spans.first_viewed(at).into_iter().collect());
+            spans.forget(3);
+            spans.forget(4);
+            out.push(sorted_slots(&spans));
+            out
+        };
+        assert_eq!(with_census(false, || run()), with_census(true, || run()));
+    }
+
+    /// The same resource given to a slot again is retired by the old path
+    /// and kept by the census's (the negative gate: the census-off arm
+    /// fails if the census path is always taken); another resource, and a
+    /// null view, retire the old one either way.
+    #[test]
+    fn a_slot_made_again_on_its_resource_retires_nothing() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let Some((a, _)) = host.upload_buffer(1 << 16) else {
+            return;
+        };
+        let Some((b, _)) = host.upload_buffer(1 << 16) else {
+            return;
+        };
+        let retires = || RETIRES.with(std::cell::Cell::get);
+        let slot = heap.count + 1;
+        with_census(false, || {
+            let before = retires();
+            heap.raw_at(slot, &a, 0, 256);
+            assert_eq!(retires(), before, "an empty slot gives nothing up");
+            heap.raw_at(slot, &a, 256, 256);
+            assert_eq!(retires(), before + 1, "as before: the same buffer again is retired");
+            heap.raw_at(slot, &b, 0, 256);
+            assert_eq!(retires(), before + 2, "another buffer");
+            heap.make_null(slot);
+            assert_eq!(retires(), before + 3, "a null view");
+        });
+        with_census(true, || {
+            let before = retires();
+            let kept_before = CENSUS_KEPT.load(std::sync::atomic::Ordering::Relaxed);
+            heap.raw_at(slot, &a, 0, 256);
+            assert_eq!(retires(), before, "an empty slot gives nothing up");
+            heap.raw_at(slot, &a, 256, 256);
+            assert_eq!(retires(), before, "the same buffer again: nothing to retire");
+            assert!(
+                CENSUS_KEPT.load(std::sync::atomic::Ordering::Relaxed) > kept_before,
+                "the resource the slot held again was kept, and counted"
+            );
+            heap.raw_at(slot, &b, 0, 256);
+            assert_eq!(retires(), before + 1, "another buffer: the first is retired");
+            heap.raw_at(slot, &b, 512, 256);
+            assert_eq!(retires(), before + 1, "the second again: nothing to retire");
+            heap.make_null(slot);
+            assert_eq!(retires(), before + 2, "a null view: the second is retired");
+            heap.make_null(slot);
+            assert_eq!(retires(), before + 2, "null on null: nothing to retire");
+        });
+    }
+
+    /// With the census on, a buffer view's write takes its slot out of the
+    /// texture queue when it was in it, and skips the queue entirely when
+    /// it was not; the queue answers the same as on the map path.
+    #[test]
+    fn the_queue_census_answers_as_the_map_did() {
+        // A placed texture view (resource word 0 says texture) and a buffer
+        // view (word 0 is the buffer marker).
+        let mut texture = [0u32; 14];
+        (texture[0], texture[4], texture[6], texture[7], texture[8]) = (3, 64, 64, 1, 71);
+        let texture_view = View::Placed(false, texture, [0u32; 16]);
+        let mut desc = [0u32; 16];
+        (desc[1], desc[6], desc[7]) = (1, 4, 16);
+        let buffer_view = View::Placed(false, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], desc);
+        let run = || {
+            let Some(heap) = HostHeap::new(false, 8) else {
+                return None; // no host GPU
+            };
+            let due = |heap: &HostHeap, frame: u64| {
+                let mut slots: Vec<u32> =
+                    heap.texture_slots_due(frame, 16).0.iter().map(|&(index, _)| index).collect();
+                slots.sort_unstable();
+                slots
+            };
+            let mut out: Vec<Vec<u32>> = Vec::new();
+            heap.note_buffer(5, Some(&texture_view), false);
+            out.push(due(&heap, 0));
+            // A buffer view in the same slot: taken out, through the flag.
+            heap.note_buffer(5, Some(&buffer_view), false);
+            out.push(due(&heap, 0));
+            // A slot never queued: the write skips the queue's lock.
+            heap.note_buffer(6, Some(&buffer_view), false);
+            out.push(due(&heap, 0));
+            // A texture view again, then the pass takes it out.
+            heap.note_buffer(5, Some(&texture_view), false);
+            assert_eq!(due(&heap, 0), [5]);
+            let write = heap.texture_slots_due(0, 16).0.iter().find(|&&(index, _)| index == 5).map(|&(_, write)| write).unwrap();
+            heap.texture_slot_done(5, write, None);
+            out.push(due(&heap, 0));
+            // And a buffer write after it still finds nothing.
+            heap.note_buffer(5, Some(&buffer_view), false);
+            out.push(due(&heap, 0));
+            Some(out)
+        };
+        let maps = with_census(false, || run());
+        let before = CENSUS_UNQUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        let pages = with_census(true, || run());
+        assert!(
+            CENSUS_UNQUEUED.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "a buffer view that was never queued took the dense path"
+        );
+        assert_eq!(maps, pages);
     }
 }
 

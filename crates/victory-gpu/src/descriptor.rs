@@ -318,14 +318,30 @@ pub(crate) fn sync_line(frames: f64) {
     if pages == 0 {
         return;
     }
+    // The dense census's own counters (VICTORY_SYNC_CENSUS=1): slots that
+    // kept the resource they held (nothing retired), and buffer-view slots
+    // taken out of the texture queue without its lock. Nothing when off.
+    let kept = host::CENSUS_KEPT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let unqueued = host::CENSUS_UNQUEUED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let census = if host::sync_census() {
+        format!(
+            "; of them {:.0} kept the resource they held and {:.0} were not queued for a texture pass \
+             (VICTORY_SYNC_CENSUS=1)",
+            kept as f64 / frames,
+            unqueued as f64 / frames
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
-         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.0} left to the \n         draws that read them through tables (VICTORY_HEAP_SYNC_TABLES=1 mirrors those too), {:.2} ms",
+         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.0} left to the \n         draws that read them through tables (VICTORY_HEAP_SYNC_TABLES=1 mirrors those too), {:.2} ms{}",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
         host::COPIED_TABLED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
-        micros as f64 / 1000.0 / frames
+        micros as f64 / 1000.0 / frames,
+        census
     );
 }
 
