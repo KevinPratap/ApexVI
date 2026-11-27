@@ -2619,7 +2619,7 @@ impl State {
         let Some(stage) = p
             .stages
             .first()
-            .filter(|s| s.shader.resolves_light || s.shader.ends_reflections)
+            .filter(|s| s.shader.resolves_light || s.shader.ends_reflections || s.shader.caches_radiance)
         else {
             return false;
         };
@@ -2637,6 +2637,14 @@ impl State {
             };
             crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
         };
+        if stage.shader.caches_radiance {
+            // The light visible surfaces send out, kept for the estimate of
+            // the indirect light (Belobug's fork, VICTORY_AMBIENT_ESTIMATE).
+            return match view(ResourceType::Uav, crate::ambient::RADIANCE) {
+                Some(View::Unordered(r, ..)) if r != 0 => crate::ambient::radiance(list, r as This),
+                _ => false,
+            };
+        }
         if !stage.shader.resolves_light {
             // The reflections, held to the light around (Belobug's
             // VICTORY_AMBIENT_REFLECT).

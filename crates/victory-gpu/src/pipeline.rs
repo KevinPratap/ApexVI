@@ -78,6 +78,10 @@ pub(crate) struct Shader {
     /// ([`crate::ambient::REFLECTED`]).
     #[cfg(windows)]
     pub(crate) ends_reflections: bool,
+    /// It keeps the light visible surfaces send out, for the estimate of
+    /// the indirect light ([`crate::ambient::RADIANCE_PROGRAM`]).
+    #[cfg(windows)]
+    pub(crate) caches_radiance: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -147,6 +151,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 draws_sky: bytes.windows(crate::ambient::SKY.len()).any(|w| w == crate::ambient::SKY),
                 #[cfg(windows)]
                 ends_reflections: bytes.windows(crate::ambient::REFLECTED.len()).any(|w| w == crate::ambient::REFLECTED),
+                #[cfg(windows)]
+                caches_radiance: bytes
+                    .windows(crate::ambient::RADIANCE_PROGRAM.len())
+                    .any(|w| w == crate::ambient::RADIANCE_PROGRAM),
             })
         })
         .clone()
