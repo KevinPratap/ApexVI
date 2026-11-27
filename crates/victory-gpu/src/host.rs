@@ -2049,6 +2049,11 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// With `VICTORY_UPLOAD_QUEUE=1` ([`crate::upload`]): the submission's
+    /// snapshot, its transfer on the copy queue, and where its bytes lie in
+    /// the buffer the direct queue copies from. Alive until the submission
+    /// has run (`Host::card_done`).
+    upload: Option<crate::upload::Plan>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4652,12 +4657,42 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut mask_tables: Vec<ID3D12Resource> = Vec::new();
-        // The changed bytes through the copy queue (`VICTORY_QUEUE2` bit
-        // 2): the landing buffer they are in, in the order of `dirty`'s
-        // ranges, once the direct queue has waited. `None`: straight from
-        // the PC's memory on the direct queue, as before.
+        // The changed bytes through a copy queue of their own
+        // (`VICTORY_UPLOAD_QUEUE=1`, `crate::upload`): taken into a private
+        // snapshot first, because these CPU sides are refreshed again by
+        // later submissions while the copy runs. The copy queue moves the
+        // snapshot into the card's memory, and the direct queue waits for
+        // it and copies from there in its order, as below with the landing
+        // buffers. `None`: straight from the PC's memory, as before.
+        // Only the plain ranges go this way; the masked pass stays.
+        let mut uploaded: Option<crate::upload::Plan> = None;
         let mut landed: Option<ID3D12Resource> = None;
-        if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
+        if crate::upload::on() {
+            let bytes: u64 = dirty
+                .iter()
+                .flat_map(|(_, ranges, _)| ranges.iter().map(|&(a, b)| (b - a) as u64))
+                .sum();
+            if bytes > 0 {
+                let sources: Vec<crate::upload::Source> = dirty
+                    .iter()
+                    .map(|(shadow, ranges, _)| crate::upload::Source {
+                        data: shadow.card_data(),
+                        len: shadow.card_sides().map_or(0, |(_, _, size)| size),
+                        runs: ranges,
+                    })
+                    .collect();
+                let mut snapshot = |size: u64| self.upload_buffer(size);
+                let mut bounce = |size: u64| self.uav_buffer(size);
+                // SAFETY: the CPU sides' mappings live as long as their
+                // copies (held in the plan), and the ranges lie inside them
+                // (checked by `take`). The submitting thread alone refreshes
+                // them, and is here.
+                uploaded = unsafe { crate::upload::take(&self.device, &self.queue, &sources, &mut snapshot, &mut bounce) };
+                if uploaded.is_none() {
+                    crate::upload::fallback();
+                }
+            }
+        } else if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
             let bytes: u64 = dirty
                 .iter()
                 .filter(|(shadow, _, _)| shadow.carded())
@@ -4714,17 +4749,29 @@ impl Host {
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
                     // Where the next range lies in the landing buffer.
                     let mut at = 0u64;
-                    for (shadow, ranges, masks) in &dirty {
+                    // Where the next sent range is in the upload's runs.
+                    let mut taken = 0usize;
+                    for (i, (shadow, ranges, masks)) in dirty.iter().enumerate() {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
                         // the masked pass's entries, alive until the plan is done
                         let masked = card_masked_entries(self, masks, &mut mask_tables);
                         for &(a, b) in ranges {
-                            match &landed {
-                                Some(landing) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
-                                None => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
+                            match (&uploaded, &landed) {
+                                // The snapshot's bytes, where `crate::upload`
+                                // put them in the bounce buffer.
+                                (Some(up), _) => match up.runs(i).get(taken) {
+                                    Some(&(from, in_bounce, n)) => {
+                                        debug_assert_eq!(from, a, "upload runs align with the sent ranges");
+                                        list.CopyBufferRegion(&shadow.buffer, a as u64, up.source(), in_bounce, n);
+                                    }
+                                    None => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
+                                },
+                                (None, Some(landing)) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
+                                (None, None) => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
                             }
+                            taken += 1;
                             at += (b - a) as u64;
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
@@ -4805,6 +4852,7 @@ impl Host {
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            upload: uploaded,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4941,6 +4989,12 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        // The submission has run: the copy queue's read of its snapshot and
+        // the direct queue's reads of the bounce buffer are done, and the
+        // slot may be used again (before the early return below).
+        if let Some(upload) = plan.upload {
+            crate::upload::give_back(upload);
+        }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
@@ -8613,6 +8667,7 @@ impl Meter {
         late_line(frames);
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
+        crate::upload::line(frames);
         crate::plaincopy::line(frames);
         if let Some(host) = host() {
             host.drain_messages();

@@ -3716,6 +3716,14 @@ impl Shadow {
         Some((&card.staging, before, card.size))
     }
 
+    /// The CPU side's mapping (`data`): what a refresh writes, and where a
+    /// submission's upload is taken from (`crate::upload`). For a copy in
+    /// the card's memory, the staging buffer's; `card_sides`' size bounds
+    /// what may be read.
+    pub(crate) fn card_data(&self) -> *const u8 {
+        self.data
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its "before" twin with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
