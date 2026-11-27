@@ -8550,6 +8550,7 @@ impl Meter {
         crate::watch::absent_line(frames);
         crate::watch::rest_line(frames);
         crate::watch::bits_line(frames);
+        crate::watch::port_journal_line(frames);
         #[cfg(feature = "diagnostics")]
         if prep_split_configured() {
             static WAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
