@@ -286,6 +286,10 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Renderer port 5: the root SRV parameters that were root CBVs read as
+    /// raw bytes; their views cover the 64 KiB a constant buffer may be
+    /// read to.
+    pub(crate) root_cbv_srvs: Vec<u8>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
@@ -391,6 +395,7 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
+                root_cbv_srvs: t.root_cbv_srvs.clone(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
             };

@@ -56,6 +56,8 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    /// Renderer port 5: root CBVs read as raw bytes through a root SRV.
+    pub root_cbv_srvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
@@ -2323,6 +2325,7 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_cbv_srvs = self.s.root_cbv_srvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -2331,6 +2334,7 @@ impl<'a> Lower<'a> {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            root_cbv_srvs,
             root_srvs,
             root_uavs,
             #[cfg(test)]
@@ -5621,6 +5625,16 @@ impl<'a> Lower<'a> {
             Some(_) => None,
         };
         if let Some(stride) = picked {
+            if super::shader::constants_raw() {
+                // Renderer port 5: the host gives the slot's bytes as a raw
+                // view whether the title's descriptor is a constant buffer's
+                // or a buffer view's; either way the same dwords come back.
+                let h = self.handle(site, src, false, (11, 0))?;
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
@@ -5679,6 +5693,14 @@ impl<'a> Lower<'a> {
                 );
                 let x = self.s.m.extract(c, r, 0);
                 let x = self.as_int(x);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
+        if let Some(h) = self.constants_raw(site, src)? {
+            // Renderer port 5: the host gives the slot a raw view of the
+            // same bytes the constant buffer view would have shown.
+            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -6111,6 +6133,92 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::shader::constants_raw`]):
+    /// the `count` dwords of a constant buffer read as raw bytes through `h`
+    /// at byte `addr`, up to four dwords a load (the mask of a raw load's
+    /// channels).
+    fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let off = self.s.m.i32(4 * first);
+            let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::shader::constants_raw`]):
+    /// the handle a constant buffer `src` is read through as raw bytes, or
+    /// `None` to read it as a constant buffer, as before.
+    ///
+    /// The console takes constant buffers on 16 bytes, the host on 256: the
+    /// layer copied each one the title's tables name into upload memory of
+    /// its own at every submission, and each root one not on 256 bytes (64
+    /// KiB each). A raw view starts on 16 bytes and a root SRV anywhere on
+    /// 4, so read so the card can take the title's bytes where they are:
+    /// - a table's (or one picked from the view heap): through its slot's
+    ///   descriptor, which the host makes a raw view of the same bytes;
+    /// - a root one: as the root SRV `t<slot>`, which the host binds at the
+    ///   title's address like any root SRV.
+    ///
+    /// Anything else (a descriptor built otherwise, or chosen between kinds
+    /// of parameter) stays a constant buffer.
+    fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::constants_raw() {
+            return Ok(None);
+        }
+        if let Source::Built { address, .. } = src {
+            let Some(&rp) = self.x.native.layout.get(address.param) else {
+                return Ok(None);
+            };
+            let kind = self.used_kind(src).map(|u| u.kind);
+            if rp.root == RootType::Descriptor && matches!(kind, Some(ResourceType::Cbv) | None) {
+                return Ok(Some(self.root_cbv_srv(rp.slot)));
+            }
+            return Ok(None);
+        }
+        let x = self.x;
+        let scalar = &self.scalar;
+        let through_heap = src.leaves().iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
+                .get(load)
+                .and_then(|a| x.native.layout.get(a.param))
+                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+            _ => false,
+        });
+        if !through_heap {
+            return Ok(None);
+        }
+        Ok(Some(self.handle(site, src, false, (11, 0))?))
+    }
+
+    /// Renderer port 5: the root SRV handle a root CBV is read through, the
+    /// slot also noted for the host (it binds the view to the 64 KiB a
+    /// constant buffer may be read to).
+    fn root_cbv_srv(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.s.root_cbv_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let h = self.s.root_srv_handle(slot);
+        self.s.root_cbv_srvs.push((slot, h));
+        h
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -10410,7 +10518,13 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            // Renderer port 5: read as raw bytes where the host gives the
+            // slot a raw view of them.
+            let raw = self.constants_raw(site, src)?;
+            let h = match raw {
+                Some(h) => h,
+                None => self.handle(site, src, false, (13, 0x1_0000))?,
+            };
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -10425,7 +10539,10 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+                let x = match raw {
+                    Some(_) => self.raw_dwords(h, a, 1)[0],
+                    None => self.cbuffer_dword(h, a),
+                };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

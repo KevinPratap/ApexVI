@@ -1890,6 +1890,25 @@ impl HostHeap {
         };
     }
 
+    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
+    /// one) show the constant buffer of `size` bytes at `address` of the
+    /// title's memory `shadow` as a raw view of those bytes, which translated
+    /// shaders read: no copy, no step at submission. Whether the view was
+    /// made (`false`: the caller copies the bytes and views the copy).
+    pub(crate) fn constant_raw_at(
+        &self,
+        index: u32,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        size: u32,
+    ) -> bool {
+        let Some(kept) = constant_raw_view(shadow, address, size, self.cpu(index)) else {
+            return false;
+        };
+        self.keep(index, kept);
+        true
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
@@ -2904,6 +2923,63 @@ fn twin_uav(
     Some(desc)
 }
 
+/// The bytes of the constant buffer view a descriptor of `size` bytes makes:
+/// whole 256s, and at most the 64 KiB a shader can index. The host removes
+/// the device for a larger view, and the title's heap holds such sizes in
+/// slots it does not use.
+fn constant_bytes(size: u32) -> u32 {
+    const LARGEST: u32 = 64 << 10;
+    size.min(LARGEST).next_multiple_of(256)
+}
+
+/// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size`
+/// bytes at `address` of the title's memory `shadow` as a raw view of its
+/// bytes at `at`, which translated shaders read. `None` (no view made): not
+/// on 16 bytes, or no bytes to view.
+fn constant_raw_view(
+    shadow: &crate::shadow::Shadow,
+    address: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let host = host()?;
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe {
+        (
+            shadow.buffer.GetGPUVirtualAddress(),
+            shadow.buffer.GetDesc().Width,
+        )
+    };
+    let offset = shadow
+        .gpu(address)
+        .checked_sub(base)
+        .filter(|&o| o < width && crate::port_cbv::raw_ok(o))?;
+    let room = width - offset;
+    let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+    if bytes == 0 {
+        return None;
+    }
+    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 4,
+                NumElements: (bytes / 4) as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: a slot of our heap; the range lies in the live buffer.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(&shadow.buffer, Some(&raw), at)
+    };
+    Some(Some(shadow.buffer.clone()))
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -2912,6 +2988,14 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
+            if crate::port_cbv::on() {
+                // Renderer port 5: shaders read constant buffers as raw
+                // bytes through this slot; a constant buffer view here would
+                // be read raw, with no end on AMD.
+                let kept = constant_raw_view(&shadow, address, size, at)?;
+                crate::port_cbv::raw_slot();
+                return Some(kept);
+            }
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(
@@ -3322,6 +3406,12 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if crate::port_cbv::on() {
+                // Renderer port 5: the shader reads the slot raw; a null raw
+                // view reads zeros, a null constant buffer view is the wrong
+                // kind of descriptor.
+                return null_buffer_view(at);
+            }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };

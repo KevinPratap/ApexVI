@@ -115,7 +115,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    set_view_heap_limit, view_heap_limit,
+    constants_raw, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -305,6 +305,11 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// Renderer port 5: root CBVs the shader reads as raw bytes
+    /// ([`constants_raw`]), each a root SRV (`t<index>` in
+    /// [`ROOT_CBV_SPACE`]) the host binds to the 64 KiB a constant buffer
+    /// may be read to.
+    pub root_cbv_srvs: Vec<u8>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -804,6 +809,7 @@ fn emit_program(
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        root_cbv_srvs: l.root_cbv_srvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
@@ -954,6 +960,16 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    /// Renderer port 5: the switch changes the translation, so the shader
+    /// cache's key must hold its value (the build script lists every switch
+    /// the translator reads; `victory-gpu`'s `shader_cache` keys on the
+    /// fingerprint that folds it in).
+    #[test]
+    fn the_raw_constant_buffer_switch_is_in_the_translation_fingerprint() {
+        let names: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        assert!(names.contains(&"VICTORY_PORT_CBV"), "{names:?}");
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -1204,6 +1220,7 @@ mod tests {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            root_cbv_srvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
@@ -1216,6 +1233,7 @@ mod tests {
                 samplers: Vec::new(),
                 static_samplers: Vec::new(),
                 root_cbvs: Vec::new(),
+                root_cbv_srvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
@@ -1505,6 +1523,7 @@ mod tests {
                 samplers: Vec::new(),
                 static_samplers: Vec::new(),
                 root_cbvs: l.root_cbvs,
+                root_cbv_srvs: l.root_cbv_srvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
@@ -1913,5 +1932,172 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// read as raw bytes through its slot, at a constant and at a computed
+    /// offset, and gives the dwords the constant buffer read gives. Left a
+    /// constant buffer view at that slot (what the host made before the
+    /// port), the same translation does not read the constant buffer: the
+    /// host's side of the switch is needed as much as the shader's.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_read_as_raw_bytes_at_their_slot() {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xF428_0404,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0xF420_0504,
+            0x0000_0000, // s_buffer_load_dword s20, s[8:11], s0
+        ];
+        for (out, s) in (16..21u32).enumerate() {
+            // v_mov_b32 v1, s<s>; buffer_store_dword v1, s[12:15], offset 4 * out
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lowered = |raw: bool| {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            l
+        };
+        let (before, after) = (lowered(false), lowered(true));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let data: Vec<u32> = (0..16u32)
+            .map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000)
+            .collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let s0 = 8u32;
+        let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |l: super::lower::Lowered, views: Vec<super::host::View>| -> Result<Vec<u32>, String> {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let host = super::host::Host::new(true)?;
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_cbv_srvs: l.root_cbv_srvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs)?;
+            let out = host.dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )?;
+            Ok(out[0][..5].to_vec())
+        };
+        let off = match run(
+            before,
+            vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)],
+        ) {
+            Ok(got) => got,
+            Err(e) if e.contains("WARP") || e.contains("device") => {
+                eprintln!("no software adapter; the dispatch is skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("the constant buffer read failed: {e}"),
+        };
+        assert_eq!(off, want, "the constant buffer view reads the constant buffer");
+        let on = run(
+            after,
+            vec![
+                super::host::View::Buffer {
+                    data: &data,
+                    stride: super::host::Stride::Raw,
+                },
+                super::host::View::RawUav(8),
+            ],
+        )
+        .expect("the raw read runs");
+        assert_eq!(on, want, "the raw view gives the same dwords");
+        // Negative gate: the switch's translation with the host still making
+        // a constant buffer view at the slot (as before the port) does not
+        // read the constant buffer. Without the host's raw view the port
+        // would be wrong, so the test fails if that side is dropped.
+        let stale = run(
+            lowered(true),
+            vec![super::host::View::Cbv(&other), super::host::View::RawUav(8)],
+        );
+        assert!(
+            stale.as_ref().is_err() || stale.as_ref().is_ok_and(|got| got != &want),
+            "a constant buffer view at a raw-read slot gave the constant buffer's dwords: {stale:?}"
+        );
     }
 }

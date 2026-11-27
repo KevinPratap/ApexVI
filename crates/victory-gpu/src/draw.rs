@@ -353,10 +353,11 @@ pub(crate) struct State {
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
-    /// shows: later draws of the list bring that one up to date, whatever
-    /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    /// address; 0 for none, the bytes the view covers; `u64::MAX` for all
+    /// that is left) → dynamic slot, and the host copy the slot shows: later
+    /// draws of the list bring that one up to date, whatever copy the address
+    /// would find by then (`shadow.rs` `tails`).
+    root_srv_slots: std::collections::HashMap<(usize, u64, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
@@ -828,7 +829,7 @@ pub(crate) fn dispatched() -> u64 {
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+fn root_view(list: &HostList, address: u64, srv: bool, bound: Option<u64>) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -837,9 +838,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let shadow = crate::shadow::find(address, 1)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
+    let len = shadow.left(address).min(if srv {
+        limit.min(bound.unwrap_or(u64::MAX))
+    } else {
+        1 << 16
+    });
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -1475,11 +1478,15 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                    // Renderer port 5: a root CBV read as raw bytes is bound
+                    // as a root SRV; its reads stay within the 64 KiB a
+                    // constant buffer may be read to.
+                    let limit = (srv && stage.root_cbv_srvs.contains(&slot)).then_some(1 << 16);
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, limit) {
                             return false;
                         }
                         continue;
@@ -1491,12 +1498,12 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, limit) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, limit) else {
                         continue;
                     };
                     if biased {
@@ -1682,6 +1689,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        bound: Option<u64>,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -1692,10 +1700,14 @@ impl State {
             return false;
         };
         // A view that begins early is another view than one that does not
-        // (title addresses stay below bit 63).
+        // (title addresses stay below bit 63); one of the bytes of a
+        // constant buffer, of another number than the bytes of all that is
+        // left.
+        let covered = bound.unwrap_or(u64::MAX);
         let key = (
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
+            covered,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
@@ -1707,6 +1719,7 @@ impl State {
                 self.dynamic.push((key.0, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+                let len = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| s.left(a).min(covered);
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
@@ -1716,9 +1729,9 @@ impl State {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at(index, &s.buffer, offset - bias, len(*a, s) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at(index, &s.buffer, offset, len(*a, s));
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -1738,7 +1751,7 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            s.refresh(list, *a, s.left(*a).min(covered));
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3197,6 +3210,36 @@ impl State {
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // Renderer port 5: the shader reads this slot's
+                        // constant buffer as raw bytes. Title memory in place
+                        // is the card's to read where it is; otherwise the
+                        // bytes are copied as before and the slot is a raw
+                        // view of the copy (a constant buffer view would be
+                        // read raw, with no end on AMD).
+                        if crate::port_cbv::on() {
+                            if crate::port_cbv::place()
+                                && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                                && shadow.in_place()
+                            {
+                                if host.constant_raw_at(index, &shadow, address, size) {
+                                    crate::port_cbv::in_place(size);
+                                    continue;
+                                }
+                                crate::port_cbv::copied(true);
+                            } else {
+                                crate::port_cbv::copied(false);
+                            }
+                            let Some((buffer, gpu, to)) = list.scratch_raw(u64::from(size)) else {
+                                host.make_null(index);
+                                continue;
+                            };
+                            list.defer_fill(to, address as *const u8, size as usize);
+                            // SAFETY: a live buffer.
+                            let base = unsafe { buffer.GetGPUVirtualAddress() };
+                            let len = u64::from(size.next_multiple_of(256));
+                            host.raw_at(index, &buffer, gpu - base, len);
+                            continue;
+                        }
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                             host.make_null(index);
                             continue;

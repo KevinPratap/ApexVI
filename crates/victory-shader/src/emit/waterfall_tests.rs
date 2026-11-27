@@ -81,6 +81,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
+        root_cbv_srvs: lowered.root_cbv_srvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),

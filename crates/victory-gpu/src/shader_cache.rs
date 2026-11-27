@@ -74,6 +74,13 @@ fn build() -> [u8; 32] {
     }
     h.update(&victory_shader::emit::translation_fingerprint());
     h.update(include_bytes!("shader_cache.rs"));
+    // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+    // bytes. Only when on, so the translations cached without it keep their
+    // key (the translator's own fingerprint already folds in its value at
+    // run time; this keeps the host's side of the switch on the key too).
+    if victory_shader::emit::constants_raw() {
+        h.update(b"VICTORY_PORT_CBV=1");
+    }
     *h.finalize().as_bytes()
 }
 
@@ -263,7 +270,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs, &s.root_cbv_srvs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
@@ -336,6 +343,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
+    let root_cbv_srvs = r.list()?;
     let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -354,6 +362,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        root_cbv_srvs,
         root_srvs,
         root_uavs,
         root_indexed_views,
@@ -382,6 +391,7 @@ mod tests {
                 0,
             ])],
             root_cbvs: vec![2],
+            root_cbv_srvs: vec![4],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
             root_indexed_views: vec![RootIndexedView {
