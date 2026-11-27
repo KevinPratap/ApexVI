@@ -50,6 +50,12 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
+    /// Whether a guard (and the copy's skip below) may stand for this
+    /// texture's contents: not for the title's video picture planes
+    /// (`VICTORY_VIDEO_PLANES=1`, ported from foxhound/VIctory-NVIDIA
+    /// 77e13a97), which the decoder writes through another view of the same
+    /// pages, so the ring of frames showed earlier ones again.
+    guard_view: bool,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -723,8 +729,11 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
-    // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // frame was recorded before that check). Not for a video's picture
+    // plane (`guard_view` false, `VICTORY_VIDEO_PLANES=1`): its copy is
+    // recorded here, taking what the check puts in the staging buffer at
+    // this list's submission.
+    if staging.guard_view && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -1649,6 +1658,20 @@ fn make_staging(
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    // Port of foxhound/VIctory-NVIDIA 77e13a97 ("the intro video without
+    // flicker"): a software-decoded movie's picture planes are linear,
+    // single-level R8 textures the decoder writes through another view of
+    // the same pages, which the guard on the sampled view does not see. With
+    // `VICTORY_VIDEO_PLANES=1` such a plane always records its copy, so the
+    // ring of three frames cannot re-show earlier ones (colour ghosts).
+    static PLANES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let video_planes = *PLANES.get_or_init(|| std::env::var_os("VICTORY_VIDEO_PLANES").is_some_and(|v| v == "1"));
+    let guard_view = !(video_planes
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1
+        && layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR);
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         u32::from(d.MipLevels)
     } else {
@@ -1692,6 +1715,7 @@ fn make_staging(
         first: crate::resource::levels_left_off(&desc, &d),
         bytes: total,
         memory,
+        guard_view,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
