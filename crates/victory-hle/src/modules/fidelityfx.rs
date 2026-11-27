@@ -416,6 +416,17 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+    // `VICTORY_FSR_SHARPEN=0..1`: the title's own sharpening setting replaced
+    // with ours. FSR 3.1 runs its RCAS pass inside the upscale, a few tenths of
+    // a ms on this card (12-18 of a 130 ms frame busy), and sharpens the 720p
+    // internal render's upscale without any texture memory.
+    static SHARPEN: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    if let Some(s) = *SHARPEN.get_or_init(|| {
+        std::env::var("VICTORY_FSR_SHARPEN").ok().and_then(|v| v.trim().parse().ok())
+    }) {
+        dispatch.rest[8] = 1;
+        dispatch.rest[9] = s.to_bits();
+    }
     let list = dispatch.list.cast::<Object>().cast_const();
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
