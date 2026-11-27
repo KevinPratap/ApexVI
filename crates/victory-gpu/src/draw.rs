@@ -751,6 +751,25 @@ fn pass_timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// `VICTORY_RECHECK_LATER`: once the ladder above ends, how many frames later
+/// the memory of a texture picked by index is looked at again, and again, for
+/// the rest of the run (0, the default, keeps the old end: never again).
+///
+/// The ladder stops after its last look (~400 frames, 50-170 s at our fps);
+/// a texture the title streams new data into after that keeps the host copy
+/// from its first upload for the rest of the run. Each later look reads the
+/// same 48 KiB fingerprint, so 20,000 textures at 1,200 frames cost about 17
+/// looks a frame -- under 1 MB of reads.
+fn recheck_later() -> u64 {
+    static SET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_RECHECK_LATER")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2292,7 +2311,24 @@ impl State {
                             Some(wait) => {
                                 host.texture_slot_recheck(index, write, frame + wait, (at, len), print, step + 1, uploaded)
                             }
-                            None => host.texture_slot_done(index, write, None),
+                            None => {
+                                // The ladder's end: done, or (VICTORY_RECHECK_LATER) a
+                                // slow look every so many frames for the rest of the run.
+                                let later = recheck_later();
+                                if later > 0 {
+                                    host.texture_slot_recheck(
+                                        index,
+                                        write,
+                                        frame + later,
+                                        (at, len),
+                                        print,
+                                        step,
+                                        uploaded,
+                                    );
+                                } else {
+                                    host.texture_slot_done(index, write, None);
+                                }
+                            }
                         }
                     }
                     continue;
