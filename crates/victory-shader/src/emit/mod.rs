@@ -146,6 +146,15 @@ pub fn builder_root_buffers() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ROOT_BUFFERS").is_some_and(|v| v == "1"))
 }
 
+/// Whether a structure's size the builder reads with a vector load through a
+/// root view counts as none where the header is no structure's
+/// (`VICTORY_BVH_HEADER_CHECK=1`; opt-in, with `VICTORY_BVH_ROOT_BUFFERS`).
+/// Part of the translation.
+pub fn builder_header_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_HEADER_CHECK").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_BVH_LOOP_LIMIT=<n>`: the iteration limit of the structure
 /// builder's loops (programs with a spilled user-data table) instead of a
 /// compute program's 4,096. Opt-in; part of the translation.

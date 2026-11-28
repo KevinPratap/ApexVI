@@ -10148,7 +10148,21 @@ impl<'a> Lower<'a> {
         // shows and its headers to the arenas: every structure it built had a
         // header and nothing else (run batch148). From Belobug/
         // VIctory-Belobug-AMD lower.rs `buffer`.
+        // A structure's size (its header's second dword) read through a root
+        // view by address (`VICTORY_BVH_HEADER_CHECK=1`): see below.
+        let mut header_size = false;
         if super::builder_root_buffers() && self.root_address(src).is_some() {
+            header_size = super::builder_header_check()
+                && *offset == 4
+                && !*offen
+                && index.is_none()
+                && count == 1
+                && !store
+                && atomic.is_none()
+                && narrow.is_none()
+                && !typed
+                && !d16
+                && format.is_none();
             if let Some(element) = index {
                 if used.is_none_or(|u| u.stride != 1) {
                     return Err("an indexed access through a root view by address");
@@ -10156,11 +10170,38 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
-                off = byte;
+            match self.root_memory(src, off, guard, store || atomic.is_some()) {
+                Some((_, byte)) => off = byte,
+                None => header_size = false,
             }
         }
         let c = self.cur;
+        if header_size {
+            // The size of what is not a structure (no version 6 in the
+            // header's first dword) or no size one can have (2^20 nodes and
+            // more) reads 0: the builder's copy stage loops over the size,
+            // and half of what it was given in a full live run was not a
+            // structure yet, up to 2^38 bytes of it (run batch155). As
+            // `super::builder_bounds` does for scalar loads of the size.
+            let h = self.handle(site, src, false, (11, 0))?;
+            let (mask, align, four) = (self.s.m.i8(3), self.s.m.i32(4), self.s.m.i32(4));
+            let iu = self.s.m.undef(self.s.t.i32);
+            let at = self.s.m.bin(c, Bin::Sub, off, four);
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, iu, mask, align]);
+            let (v, n) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+            let (v, n) = (self.as_int(v), self.as_int(n));
+            let (low, six, most, zero) = (self.s.m.i32(0xffff), self.s.m.i32(6), self.s.m.i32(1 << 20), self.s.m.i32(0));
+            let version = self.s.m.bin(c, Bin::And, v, low);
+            let is_six = self.s.m.cmp(c, pred::EQ, version, six);
+            let sane = self.s.m.cmp(c, pred::IULT, n, most);
+            let ok = self.s.m.bin(c, Bin::And, is_six, sane);
+            let x = self.s.m.select(c, ok, n, zero);
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            self.write(inst, Reg::V(reg), x, guard);
+            return Ok(());
+        }
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         let iu = self.s.m.undef(self.s.t.i32);
