@@ -2191,6 +2191,45 @@ impl HostHeap {
         true
     }
 
+    /// `VICTORY_HEAP_AUDIT=1` (diagnostics): of slots `0..count` of the title's
+    /// heap at `start` (records `step` bytes apart), those whose host
+    /// descriptor was made from another record than the one there now
+    /// (stale), and those holding a view of ours never made (unmade; slots
+    /// left for their draws are 0 by design and are counted apart), with a
+    /// few slot numbers of each.
+    pub(crate) fn audit(&self, start: u64, step: u64, count: u32) -> ([u64; 4], Vec<u32>) {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut stale, mut unmade, mut views, mut tabled) = (0u64, 0u64, 0u64, 0u64);
+        let frame = crate::frame::current();
+        let mut some = Vec::new();
+        for index in 0..count.min(self.count) {
+            let handle = start + u64::from(index) * step;
+            let mut rec = [0u32; 3];
+            if !crate::host::read_into(handle as *const u8, bytemuck_bytes(&mut rec)) {
+                continue;
+            }
+            let [tag, i, generation] = rec;
+            if tag != VIEW_TAG || view_at(i, generation).is_none() {
+                continue;
+            }
+            views += 1;
+            let key = u64::from(generation) << 32 | u64::from(i);
+            let have = made[index as usize];
+            if have == 0 {
+                unmade += 1;
+            } else if have != key {
+                stale += 1;
+                if self.tabled_lately(index, frame) {
+                    tabled += 1;
+                }
+                if some.len() < 12 {
+                    some.push(index);
+                }
+            }
+        }
+        ([views, stale, unmade, tabled], some)
+    }
+
     /// [`HostHeap::mirror_copied`] for every record of one changed page of
     /// the title's heap (`super::sync_heaps`): title slots `slots`, the
     /// record of slot `i` at title address `start + i * step`, and `page`
@@ -4996,4 +5035,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             "a 16-bit view read as a float must come back zero (the bug)"
         );
     }
+}
+
+/// The bytes of `words`, to read title memory into.
+fn bytemuck_bytes(words: &mut [u32; 3]) -> &mut [u8] {
+    // SAFETY: twelve plain bytes.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 12) }
 }

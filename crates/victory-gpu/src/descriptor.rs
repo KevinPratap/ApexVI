@@ -298,10 +298,64 @@ pub(crate) fn sync_heaps() {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    heap_audit(&heaps);
     drop(heaps);
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, started.elapsed().as_micros() as u64]) {
         count.fetch_add(n, Relaxed);
     }
+}
+
+/// `VICTORY_HEAP_AUDIT=1` (diagnostics), every 30 frames after a sync: how many
+/// shader-visible slots holding a view of ours have a host descriptor made
+/// from an older record (stale) or none made (unmade), and how long the
+/// stale ones have been so: a shader that picks such a slot by index reads
+/// the texture the slot held before (the character faces' confetti and wrong
+/// patches, 2026-11-28).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn heap_audit(heaps: &[(u64, u64, usize)]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static AGES: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_AUDIT").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if frame < last + 30 || LAST.compare_exchange(last, frame, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_err() {
+        return;
+    }
+    let mut ages = AGES.lock().unwrap_or_else(|e| e.into_inner());
+    let ages = ages.get_or_insert_with(Default::default);
+    let mut seen = std::collections::HashSet::new();
+    for &(start, _end, at) in heaps {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
+        };
+        let ([views, stale, unmade, tabled], some) = host.audit(start, u64::from(step), heap.desc.count);
+        if views == 0 {
+            continue;
+        }
+        for &i in &some {
+            seen.insert((at, i));
+            ages.entry((at, i)).or_insert(frame);
+        }
+        let olds: Vec<u64> = some.iter().map(|&i| frame - ages[&(at, i)]).collect();
+        tracing::info!(
+            frame,
+            heap = format_args!("{start:#x}"),
+            views,
+            stale,
+            unmade,
+            stale_of_tables_lately = tabled,
+            some = ?some,
+            stale_for_frames = ?olds,
+            "heap audit: slots whose host descriptor is not the title's record now"
+        );
+    }
+    ages.retain(|k, _| seen.contains(k));
 }
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
