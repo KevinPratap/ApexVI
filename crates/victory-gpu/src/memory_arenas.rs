@@ -664,6 +664,8 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        fault_stages::take();
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -1307,5 +1309,103 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+}
+
+/// `VICTORY_BVH_FAULT_BY_STAGE=1` (diagnostics): each program that reads or
+/// writes title memory by address notes the pages it finds empty in a fault
+/// list of its own, so the log says which programs touch addresses that are
+/// not there (run batch160: the builder's, not the walkers', ~1,000 pages a
+/// frame, none of them the title's). Those pages are not made.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod fault_stages {
+    use super::*;
+
+    const REGIONS: usize = 64;
+
+    struct Stages {
+        buffer: ID3D12Resource,
+        data: usize,
+        gpu: u64,
+        names: Vec<String>,
+        /// By region: faults seen, frames, a few pages.
+        seen: Vec<(u64, Vec<u64>)>,
+        frames: u64,
+    }
+
+    // SAFETY: the mapping is the process's; accesses are under the mutex.
+    unsafe impl Send for Stages {}
+
+    static STAGES: Mutex<Option<Stages>> = Mutex::new(None);
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULT_BY_STAGE").is_some_and(|v| v == "1"))
+    }
+
+    /// The fault list of the program named `name`.
+    pub(crate) fn address(name: &str) -> Option<u64> {
+        if !on() {
+            return None;
+        }
+        let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_none() {
+            let host = host()?;
+            let bytes = REGIONS as u64 * u64::from(MEMORY_FAULTS) * 4;
+            let (buffer, data) = host.shared_buffer(bytes)?;
+            // SAFETY: a fresh mapping of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            *s = Some(Stages { buffer, data: data as usize, gpu, names: Vec::new(), seen: vec![(0, Vec::new()); REGIONS], frames: 0 });
+        }
+        let s = s.as_mut()?;
+        let n = match s.names.iter().position(|x| x == name) {
+            Some(n) => n,
+            None if s.names.len() < REGIONS - 1 => {
+                s.names.push(name.to_owned());
+                s.names.len() - 1
+            }
+            None => REGIONS - 1,
+        };
+        Some(s.gpu + n as u64 * u64::from(MEMORY_FAULTS) * 4)
+    }
+
+    /// The buffer, for a list to hold.
+    pub(crate) fn buffer() -> Option<ID3D12Resource> {
+        STAGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.buffer.clone())
+    }
+
+    /// Once a frame: counts and clears every program's list; logs every 300.
+    pub(crate) fn take() {
+        let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = s.as_mut() else { return };
+        s.frames += 1;
+        for r in 0..REGIONS {
+            for i in 1..MEMORY_FAULTS as usize {
+                let at = (s.data as *mut u32).wrapping_add(r * MEMORY_FAULTS as usize + i);
+                // SAFETY: inside the mapping; a number missed now comes again.
+                let page = unsafe { at.read_volatile() };
+                if page != 0 {
+                    s.seen[r].0 += 1;
+                    if s.seen[r].1.len() < 6 {
+                        s.seen[r].1.push(u64::from(page) * PAGE);
+                    }
+                    // SAFETY: as above.
+                    unsafe { at.write_volatile(0) };
+                }
+            }
+        }
+        if s.frames.is_multiple_of(300) {
+            let mut rows: Vec<String> = Vec::new();
+            for (r, (n, some)) in s.seen.iter().enumerate() {
+                if *n > 0 {
+                    let name = s.names.get(r).map_or("(others)", |x| x.as_str());
+                    let some: Vec<String> = some.iter().map(|p| format!("{p:#x}")).collect();
+                    rows.push(format!("{name}: {:.1} a frame, e.g. {}", *n as f64 / s.frames as f64, some.join(" ")));
+                }
+            }
+            tracing::info!(frames = s.frames, "title memory by address: empty pages by program: {}", rows.join(" | "));
+        }
     }
 }

@@ -1508,6 +1508,10 @@ impl State {
                     } else {
                         crate::memory_arenas::Use::Reads
                     };
+                    #[cfg(feature = "diagnostics")]
+                    if use_ == crate::memory_arenas::Use::Reads {
+                        crate::pipeline::note_walker(self.pipeline as This);
+                    }
                     self.memory_ready_arenas(list, t, compute, use_)
                 } else {
                     self.memory_ready(list, compute, writes)
@@ -1632,13 +1636,23 @@ impl State {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
+                        #[cfg(feature = "diagnostics")]
+                        let faults = crate::memory_arenas::fault_stages::address(&crate::pipeline::first_hash(self.pipeline as This))
+                            .inspect(|_| {
+                                if let Some(b) = crate::memory_arenas::fault_stages::buffer() {
+                                    list.keep(&b);
+                                }
+                            })
+                            .unwrap_or(m.faults);
+                        #[cfg(not(feature = "diagnostics"))]
+                        let faults = m.faults;
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
                             if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                l.SetComputeRootUnorderedAccessView(param, faults);
                             } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                l.SetGraphicsRootUnorderedAccessView(param, faults);
                             }
                         }
                     }

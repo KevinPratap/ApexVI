@@ -502,6 +502,32 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// The first shader hash of the title's pipeline `this` (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn first_hash(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    pipeline(this).shaders.first().map(|s| s.hash.clone()).unwrap_or_default()
+}
+
+/// Logs, once per program, a pipeline that reads title memory by address and
+/// is not the builder's (the programs that walk the structures).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_walker(this: This) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if this.is_null() {
+        return;
+    }
+    let hashes: Vec<String> = pipeline(this).shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    let key = hashes.join(",");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&key) {
+        seen.push(key.clone());
+        tracing::info!(n = seen.len(), shaders = %key, "a program that walks the ray-tracing structures");
+    }
+}
+
 /// `VICTORY_BVH_TRACE=1`: by builder stage, how often it is dispatched, with
 /// what flags and group counts, and how often with no groups at all; the
 /// table is logged every 20,000 builder dispatches.
