@@ -137,6 +137,15 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether buffer accesses through the structure builder's root views go to
+/// title memory by address, as its other accesses do
+/// (`VICTORY_BVH_ROOT_BUFFERS=1`; opt-in). Part of the translation. From
+/// Belobug, as [`builder_bounds`].
+pub fn builder_root_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ROOT_BUFFERS").is_some_and(|v| v == "1"))
+}
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 

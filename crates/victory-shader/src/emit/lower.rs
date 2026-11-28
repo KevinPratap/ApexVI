@@ -10140,6 +10140,27 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // Title memory by address (`VICTORY_BVH_ROOT_BUFFERS=1`): a buffer
+        // access through a root view of a program with a spilled user-data
+        // table (the structure builder's) reads and writes the host copy its
+        // other accesses by address use, from here on. Without it the
+        // builder's leaves and nodes went to the window copy the view's slot
+        // shows and its headers to the arenas: every structure it built had a
+        // header and nothing else (run batch148). From Belobug/
+        // VIctory-Belobug-AMD lower.rs `buffer`.
+        if super::builder_root_buffers() && self.root_address(src).is_some() {
+            if let Some(element) = index {
+                if used.is_none_or(|u| u.stride != 1) {
+                    return Err("an indexed access through a root view by address");
+                }
+                off = self.s.m.bin(c, Bin::Add, element, off);
+                index = None;
+            }
+            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+                off = byte;
+            }
+        }
+        let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         let iu = self.s.m.undef(self.s.t.i32);
