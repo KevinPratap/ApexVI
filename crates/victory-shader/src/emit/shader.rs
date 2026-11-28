@@ -56,6 +56,14 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// The root UAV `u<SLOT_READS>` in [`ROOT_CBV_SPACE`] of a pixel
+/// shader that picks views from the view heap by an index it computes, with
+/// `VICTORY_SLOT_READS=1` (diagnostic, opt-in; part of the translation): a
+/// raw buffer of [`SLOT_STRIDES_COUNT`] dwords where the shader stores 1 at
+/// dword `i` for each view-heap slot `i` it makes a handle of. The host
+/// reads it back to learn which slots shaders read lately (the host copies
+/// that slots hold and no shader reads can then be let go).
+pub const SLOT_READS: u8 = 252;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -483,6 +491,29 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        if !sampler && self.pixel && super::slot_reads() {
+            // Which slot this reads, for the host (`SLOT_READS`).
+            let last = self.m.i32(SLOT_STRIDES_COUNT - 1);
+            let i32t = self.t.i32;
+            let at = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.m.tag(at, super::bitcode::Tag::Clamp);
+            let two = self.m.i32(2);
+            let byte = self.m.bin(block, super::bitcode::Bin::Shl, at, two);
+            let reads = self.root_uav_handle(SLOT_READS);
+            let iu = self.m.undef(i32t);
+            let one = self.m.i32(1);
+            let mask = self.m.i8(1);
+            let align = self.m.i32(4);
+            let void = self.t.void;
+            self.op(
+                block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[reads, byte, iu, one, iu, iu, iu, mask, align],
+            );
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,

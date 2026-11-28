@@ -92,6 +92,8 @@ mod memory_arenas;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod slot_reads;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]

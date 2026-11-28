@@ -1647,6 +1647,23 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_READS {
+                    // Ours: where shaders note the view-heap slots they read.
+                    if let Some((gpu, buffer)) = crate::slot_reads::address() {
+                        crate::slot_reads::STATS[4].fetch_add(1, Ordering::Relaxed);
+                        list.keep(buffer);
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2268,6 +2285,16 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room();
+        // `VICTORY_SLOT_READS=1`: which slots shaders read; on a full card
+        // (`VICTORY_SLOT_EVICT`), the texture slots no shader read lately
+        // let their host copies go (`crate::slot_reads`).
+        crate::slot_reads::sample(frame, host.count());
+        if crate::slot_reads::evict_due(std::ptr::from_ref(host) as usize, frame) {
+            let went = host.texture_slots_evict(frame, 8192, !room);
+            if went > 0 {
+                once!("slot reads: texture slots no shader read lately are made null on a full card (VICTORY_SLOT_EVICT)");
+            }
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2512,7 +2539,14 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // `VICTORY_SLOT_READS_WHEN_FULL=1`: a slot a shader read in
+                // the latest sample is made all the same (a few hundred a
+                // sample; `crate::slot_reads`).
+                let read_now = crate::slot_reads::when_full() && crate::slot_reads::read_lately(index);
+                if read_now {
+                    crate::slot_reads::STATS[5].fetch_add(1, Ordering::Relaxed);
+                }
+                if !has_its_texture && !read_now {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds

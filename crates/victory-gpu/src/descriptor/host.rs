@@ -674,6 +674,10 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
 
+/// The due frame of a queued slot made null for want of reads
+/// ([`HostHeap::texture_slots_evict`]): due only once a shader reads it.
+const PARKED: u64 = u64::MAX;
+
 /// Frames a write of a table's slot waits in the queue for the draw that
 /// reads it, before the slot is taken for one shaders pick by index.
 /// Frames as `crate::frame::current` counts them: in its opening cutscene
@@ -762,18 +766,43 @@ impl TextureQueue {
     ///   25,000-40,000 while the textures of the shot on screen waited
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
+    ///
+    /// With `VICTORY_SLOT_READS=1`, ahead of all of them the ones shaders
+    /// read in the latest sample (`crate::slot_reads`), among them the
+    /// slots parked for want of reads ([`PARKED`]), which are due only then.
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        let reads = crate::slot_reads::on();
+        let mut lately: Vec<(u64, u32, u64)> = Vec::new();
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
+        for (&index, w) in self.slots.iter() {
+            let read = reads && crate::slot_reads::read_lately(index);
+            if w.due == PARKED {
+                if read {
+                    crate::slot_reads::STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lately.push((w.written, index, w.write));
+                }
+                continue;
+            }
+            if w.due > frame {
+                continue;
+            }
+            let class = if read {
+                &mut lately
+            } else if w.looks > 0 || w.mapped > 0 {
+                &mut again
+            } else {
+                &mut fresh
+            };
             class.push((w.written, index, w.write));
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        lately.sort_unstable_by(newest_first);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        let mut order: Vec<(u32, u64)> =
+            lately.iter().chain(&again).map(|&(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -1687,6 +1716,81 @@ impl HostHeap {
         self.unmake(&mut made, index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// With `VICTORY_SLOT_EVICT=<frames>` (and `VICTORY_SLOT_READS=1`): up
+    /// to `most` host slots holding a view of a texture the title may fill,
+    /// that no shader picked by index and no draw read through a table for
+    /// that many frames, are made null again (their host copies are then
+    /// the sweep's, `crate::resource::let_go_idle`) and parked in the queue
+    /// until a shader reads one ([`PARKED`]). Returns how many.
+    /// `act` false: only counted. Every 10th call says what it found.
+    pub(crate) fn texture_slots_evict(&self, frame: u64, most: usize, act: bool) -> usize {
+        let Some(frames) = crate::slot_reads::evict_frames() else {
+            return 0;
+        };
+        // Made slots holding something; of them, read lately by index;
+        // through a table lately; not a texture view; candidates.
+        let mut c = [0u64; 5];
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        {
+            let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+            for (index, &key) in made.iter().enumerate() {
+                if out.len() >= most {
+                    break;
+                }
+                let index = index as u32;
+                if key == 0 || kept.get(index as usize).is_none_or(Option::is_none) {
+                    continue;
+                }
+                c[0] += 1;
+                if !crate::slot_reads::unread(index, frame) {
+                    c[1] += 1;
+                    continue;
+                }
+                let tabled = self.tabled_stamp(index) & !TABLED_READ;
+                if tabled != 0 && u64::from(now.wrapping_sub(tabled)) <= frames {
+                    c[2] += 1;
+                    continue;
+                }
+                if !view_at(key as u32, (key >> 32) as u32).is_some_and(|v| is_texture_view(&v)) {
+                    c[3] += 1;
+                    continue;
+                }
+                c[4] += 1;
+                if act {
+                    out.push(index);
+                }
+            }
+        }
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(10) {
+            tracing::info!(
+                frame,
+                act,
+                held = c[0],
+                read_by_index = c[1],
+                read_by_table = c[2],
+                not_texture = c[3],
+                unread_textures = c[4],
+                "slot reads: made slots by what holds them (VICTORY_SLOT_EVICT)"
+            );
+        }
+        for &index in &out {
+            self.unmake(&mut made, index);
+        }
+        drop(made);
+        if !out.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &index in &out {
+                textures.changed(index, frame, PARKED);
+                self.set_queued(index, true);
+            }
+            crate::slot_reads::STATS[2].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        out.len()
     }
 
     /// Makes host slot `index` null again, as it is before its view is

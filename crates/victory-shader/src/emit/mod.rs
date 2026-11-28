@@ -113,7 +113,7 @@ pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, USER_DISPATCH_THREADS_X, USER_ROOT_ADDRESS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, USER_DISPATCH_THREADS_X, USER_ROOT_ADDRESS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_READS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, set_view_heap_limit, view_heap_limit,
 };
@@ -153,6 +153,14 @@ pub fn builder_root_buffers() -> bool {
 pub fn builder_header_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_HEADER_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SLOT_READS=1`: pixel shaders note the view-heap
+/// slots they pick views from (`shader.rs` `SLOT_READS`). Diagnostic,
+/// opt-in; part of the translation.
+pub fn slot_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_READS").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_BVH_LOOP_LIMIT=<n>`: the iteration limit of the structure
