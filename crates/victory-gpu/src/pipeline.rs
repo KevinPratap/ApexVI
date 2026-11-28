@@ -392,6 +392,18 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// shortcut: not a way to run: the title also reads results back (sizes,
 /// counters) and gets none, and a copy's pages are overwritten from title
 /// memory when the title writes them.
+/// `VICTORY_BVH_BACK_SIZES=1`: of the structure builder's stages, only its
+/// programs of one thread (those that store a structure's size or a count
+/// the title reads back) store into title memory; the rest stay in the host's
+/// copies as under [`builder_quarantined`]. To tell whether the title's crash
+/// in live mode (a count where it keeps a pointer, run batch137) comes from
+/// the answers it reads back or from the stages' other stores.
+#[cfg(windows)]
+pub(crate) fn builder_back_sizes_only(this: This) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BACK_SIZES").is_some_and(|v| v == "1"))
+}
+
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -1496,7 +1496,8 @@ impl State {
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
-                && !crate::pipeline::builder_quarantined(self.pipeline as This);
+                && !crate::pipeline::builder_quarantined(self.pipeline as This)
+                && !(t.threads != Some([1, 1, 1]) && crate::pipeline::builder_back_sizes_only(self.pipeline as This));
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 let ready = if crate::pipeline::builder_asked() {
