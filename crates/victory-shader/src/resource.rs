@@ -234,7 +234,7 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = t.descriptor(inst, op, site).map_err(fail)?;
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.
@@ -423,6 +423,13 @@ const MAX_ROUNDS: usize = 64;
 const MAX_JOINS: usize = 8;
 /// VGPR values followed for one dword of a descriptor kept per lane.
 const MAX_COPIES: usize = 64;
+
+/// Whether a descriptor's lanes are also known to pass its access's EXEC
+/// guard (`VICTORY_GUARDED_JOINS=1`; off by default): see [`Tracer::descriptor`].
+fn guarded_joins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDED_JOINS").is_some_and(|v| v == "1"))
+}
 
 impl<'a> Tracer<'a> {
     fn new(
@@ -1113,8 +1120,8 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, in block `at`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, at: usize) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, at `at` (block, instruction).
+    fn descriptor(&self, inst: &Inst, op: &Operand, at: Site) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1123,7 +1130,17 @@ impl<'a> Tracer<'a> {
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
         // Only the lanes that reach the access read the descriptor.
-        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at.0], true)));
+        // `VICTORY_GUARDED_JOINS=1`: and only those its EXEC guard lets run it, so a join's
+        // edge that no such lane takes holds nothing it reads (the console compiler keeps a
+        // saved EXEC where the other edge keeps the descriptor). Port of the guarded-join
+        // rule in trustno1-coder/VIctory-NVIDIA 545f89019 (codec_d), with its test.
+        if guarded_joins()
+            && let Some(l) = self.lanes
+            && let Some(guard) = l.guards.get(at.0).and_then(|g| g.get(at.1)).copied().flatten()
+        {
+            known.push((guard, true));
+        }
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
