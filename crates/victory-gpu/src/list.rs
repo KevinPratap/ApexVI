@@ -1163,9 +1163,86 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if src.kind != FOOTPRINT && !same {
+            bake_dump(list, &from, to, dst.footprint.offset as u32, host_box);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// `VICTORY_BAKE_DUMP=<dir>` (diagnostics): for up to 80 copies from a
+/// texture of 16-byte texels (R32G32B32A32: the title's block compressors
+/// write one block a texel) into a block-compressed texture, the source
+/// subresource as the card holds it after the copy, written to
+/// `<dir>/<n>-f<dst format>-<dst w>x<dst h>-sub<dst sub>-src<w>x<h>-pitch<p>-box<l,t,r,b>.bin`
+/// once the list has run: are the blocks the compressor made sound?
+#[cfg(all(windows, feature = "diagnostics"))]
+fn bake_dump(
+    list: &crate::host::HostList,
+    from: &CopyLocation,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    sub: u32,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var("VICTORY_BAKE_DUMP").ok()).as_ref() else {
+        return;
+    };
+    // SAFETY: live textures (the source is the host copy set above).
+    let (source, dest) = unsafe {
+        let source: &ID3D12Resource = &*std::ptr::from_ref(&from.resource).cast::<ID3D12Resource>();
+        (source.GetDesc(), to.GetDesc())
+    };
+    let bc = matches!(dest.Format.0, 70..=84 | 94..=99);
+    if !bc || source.Format.0 != 3 || source.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return;
+    }
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 80 {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let src_sub = from.footprint.offset as u32;
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let (mut rows, mut row, mut total) = (0u32, 0u64, 0u64);
+    // SAFETY: outputs for one subresource.
+    unsafe {
+        host.device.GetCopyableFootprints(&source, src_sub, 1, 0, Some(&mut footprint), Some(&mut rows), Some(&mut row), Some(&mut total));
+    }
+    let Some(buffer) = host.read_back_buffer(total) else {
+        return;
+    };
+    // SAFETY: a live texture; borrowed pointers the locations never release.
+    let (f, t) = unsafe {
+        (
+            D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&from.resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+            },
+            D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            },
+        )
+    };
+    // The source is in the copy source state (set for the title's copy).
+    // SAFETY: an open list; our read-back buffer, which the dump keeps.
+    unsafe { list.list.CopyTextureRegion(&t, 0, 0, 0, &f, None) };
+    // SAFETY: the title's box, if any.
+    let b = host_box.map(|b| unsafe { *b }).map_or((0, 0, 0, 0), |b| (b.left, b.top, b.right, b.bottom));
+    let path = format!(
+        "{dir}/{n:03}-f{}-{}x{}-sub{sub}-src{}x{}-pitch{}-box{},{},{},{}.bin",
+        dest.Format.0, dest.Width, dest.Height, source.Width, source.Height, footprint.Footprint.RowPitch, b.0, b.1, b.2, b.3
+    );
+    list.defer_dump(buffer, path, total as usize);
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]

@@ -2105,6 +2105,10 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Diagnostics (`VICTORY_BAKE_DUMP`, `list.rs` `bake_dump`): read-back
+    /// buffers written to files once the list has run: buffer, path, bytes.
+    #[cfg(feature = "diagnostics")]
+    dumps: Vec<(ID3D12Resource, String, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4136,6 +4140,18 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    for (buffer, path, bytes) in std::mem::take(&mut list.deferred().dumps) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of ours that the list wrote and has run.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>().cast_const(), bytes);
+                let _ = std::fs::write(&path, bytes);
+                buffer.Unmap(0, None);
+            }
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -7163,6 +7179,12 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    /// Diagnostics: writes `bytes` of `buffer` to `path` once the list has run.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn defer_dump(&self, buffer: ID3D12Resource, path: String, bytes: usize) {
+        self.deferred().dumps.push((buffer, path, bytes));
+    }
+
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
