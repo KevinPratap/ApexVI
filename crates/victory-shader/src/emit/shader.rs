@@ -87,6 +87,12 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// Belobug/VIctory-Belobug-AMD (their 0x104; 0x108 here, our 0x104 is
 /// [`USER_GROUP_BASE`]).
 pub const USER_ROOT_ADDRESS: u32 = 0x108;
+/// Of a compute program the title dispatches by a count of threads (the
+/// structure builder's of one dimension): how many threads run in all; 0
+/// (the host's default): every thread of every group. Lanes past it leave
+/// (`Lower::partial_active`). From Belobug/VIctory-Belobug-AMD, after
+/// DexNom/VIctory bc3cd4b0 (their 0x106; 0x10a here).
+pub const USER_DISPATCH_THREADS_X: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
