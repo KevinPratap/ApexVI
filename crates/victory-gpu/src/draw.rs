@@ -1242,6 +1242,57 @@ impl State {
         crate::memory::ready(list, heap, &addresses, &constants, writes)
     }
 
+    /// [`State::memory_ready`] through `crate::memory_arenas` (RT port 5,
+    /// with `VICTORY_BVH_BUILDER=1`): also the views whose addresses the
+    /// shader takes (the structures a trace walks) and the root views it may
+    /// write; from Belobug/VIctory-Belobug-AMD draw.rs `memory_ready`.
+    fn memory_ready_arenas(
+        &self,
+        list: &HostList,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        use_: crate::memory_arenas::Use,
+    ) -> Option<crate::memory::Ready> {
+        use victory_shader::{ResourceType, RootType};
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }?;
+        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (What it may write: its root views of unordered access.)
+        let written: Vec<u64> = t
+            .used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => None,
+            })
+            .collect();
+        for root in self.roots_ref(compute) {
+            match root {
+                // (Of a program that only walks structures, the structures'
+                // views below: its root views are constants and tables.)
+                Root::View(address) if use_ != crate::memory_arenas::Use::Reads => addresses.push(*address),
+                Root::Constants(values) => constants.extend_from_slice(values),
+                _ => {}
+            }
+        }
+        for u in &t.host.user_data {
+            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
+                let address = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(u.dword) * 4)
+                        .and_then(|view| crate::descriptor::host::buffer_range(&view))
+                        .map_or(0, |range| range.0),
+                    _ => 0,
+                };
+                addresses.push(address);
+            }
+        }
+        let r = crate::memory_arenas::ready(list, heap, &addresses, &written, &constants, use_, t.threads)?;
+        Some(crate::memory::Ready { directory: r.directory, faults: r.faults, base: r.base })
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -1435,7 +1486,19 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let ready = if crate::pipeline::builder_asked() {
+                    // Only through a store by address: what it stores through
+                    // views is declared with them.
+                    let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                        crate::memory_arenas::Use::Builds { back: writes }
+                    } else {
+                        crate::memory_arenas::Use::Reads
+                    };
+                    self.memory_ready_arenas(list, t, compute, use_)
+                } else {
+                    self.memory_ready(list, compute, writes)
+                };
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };

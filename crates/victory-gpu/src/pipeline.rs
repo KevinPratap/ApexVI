@@ -164,6 +164,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// A compute program's thread group (RT port 5, from Belobug pipeline.rs:
+    /// `crate::memory_arenas` sizes what a builder dispatch may reach by it).
+    pub(crate) threads: Option<[u32; 3]>,
+    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    pub(crate) stores_by_address: bool,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -292,6 +297,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     code_index::add(container, &programs);
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let threads = programs.iter().find_map(|p| match &p.io {
+        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        _ => None,
+    });
+    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -302,7 +312,24 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated { host, used, stores, threads, stores_by_address })
+}
+
+/// Whether a console program can store to memory through raw addresses:
+/// a flat or global store or atomic, or code that does not decode. The
+/// programs that only walk ray-tracing structures do not, whatever they
+/// store through views. From Belobug/VIctory-Belobug-AMD pipeline.rs.
+#[cfg(windows)]
+fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        matches!(i.encoding, Encoding::Flat | Encoding::Global)
+            && i.name()
+                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -471,6 +498,14 @@ pub(crate) fn builder_off(why: &'static str) {
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
+/// Whether the structure builder is asked for (`VICTORY_BVH_BUILDER=1`):
+/// title memory by address then goes through `crate::memory_arenas`
+/// (RT port 5) instead of `crate::memory`'s host copies.
+pub(crate) fn builder_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
