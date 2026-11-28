@@ -86,6 +86,9 @@ mod safecopy;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+// The structure builder's memory by address on the card (from Belobug; not wired yet).
+#[allow(dead_code)]
+mod memory_arenas;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
