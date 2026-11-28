@@ -73,6 +73,9 @@ pub mod queue;
 mod queue2;
 #[cfg(windows)]
 mod upload;
+// Lists' upload memory below 2^40 (`VICTORY_UPLOAD_LOW=1`; from Belobug).
+#[allow(dead_code)]
+mod upload_low;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
