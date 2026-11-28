@@ -121,6 +121,29 @@ pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
         .min()
 }
 
+/// `VICTORY_BAKE_TRACE=1` (diagnostics): the placed-texture spans of slots
+/// shaders pick by index that hold title address `at` or start within
+/// 256 KiB after it: (start, end, slots).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn spans_around(at: u64) -> Vec<(u64, u64, usize)> {
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for spans in heaps.iter().filter_map(std::sync::Weak::upgrade) {
+        let spans = spans.lock().unwrap_or_else(|e| e.into_inner());
+        for (&start, span) in spans.by_start.range(..=at).rev().take(256) {
+            if span.0 > at {
+                out.push((start, span.0, span.1.len()));
+            }
+        }
+        for (&start, span) in spans.by_start.range(at + 1..at + (256 << 10)).take(16) {
+            out.push((start, span.0, span.1.len()));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The lowest level that a view of the placed texture at `start` shows,
 /// over the slots shaders pick by index that hold one now. The title
 /// views a texture from the first level it holds. `None`: no such slot.

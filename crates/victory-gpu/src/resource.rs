@@ -2677,6 +2677,17 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A texture's title address and description (width, height, format,
+/// levels) (`VICTORY_BAKE_TRACE`, diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn texture_described(this: This) -> Option<(u64, u64, u32, u32, u16)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then(|| (r.data() as u64, r.desc.width, r.desc.height, r.desc.format, r.desc.mip_levels))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

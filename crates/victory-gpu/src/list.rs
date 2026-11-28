@@ -958,6 +958,49 @@ pub(crate) struct CopyLocation {
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
+/// `VICTORY_BAKE_TRACE=1`: the first copy into each of up to 400 title
+/// textures, with the texture's title address and the placed views of
+/// other textures over that memory (`crate::descriptor::host::spans_around`).
+/// The title bakes characters' face textures on the card and copies the
+/// compressed levels into small textures (128x128, BC1/BC7): are those
+/// placed in the memory of the textures the face shaders sample?
+#[cfg(all(windows, feature = "diagnostics"))]
+fn bake_trace(dst: This, kind: u32, sub: u32, x: u32, y: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_TRACE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 400 || seen.contains(&(dst as usize)) {
+            return;
+        }
+        seen.push(dst as usize);
+    }
+    let Some((at, w, h, format, levels)) = crate::resource::texture_described(dst) else {
+        return;
+    };
+    let spans: Vec<String> = crate::descriptor::host::spans_around(at)
+        .iter()
+        .map(|&(s, e, n)| format!("{s:#x}..{e:#x} ({} KiB, {n} slots, {:+})", (e - s) >> 10, s as i64 - at as i64))
+        .collect();
+    tracing::info!(
+        texture = ?dst,
+        at = format_args!("{at:#x}"),
+        w,
+        h,
+        format,
+        levels,
+        kind,
+        sub,
+        x,
+        y,
+        spans = ?spans,
+        "bake trace: a copy into a title texture, and the placed views over its memory"
+    );
+}
+
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1074,6 +1117,8 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        #[cfg(feature = "diagnostics")]
+        bake_trace(dst.resource, dst.kind, dst.footprint.offset as u32, x, y);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
