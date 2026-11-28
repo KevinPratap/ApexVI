@@ -2157,11 +2157,82 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        if bake {
+            self.bake_params(p, heap, host);
+        }
         PASS_BUDGET.set(Some(budget));
         self.heap_textures(list, heap, host);
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// `VICTORY_BAKE_PARAMS=1` (diagnostics, read-only): for the first 24
+    /// draws of the title's decoration bake, each buffer its shaders pick
+    /// by index through their tables' user data (the face blend's 1,216
+    /// bytes of parameters), and every dword of it that names a view-heap
+    /// slot holding a view: the dword's place, the slot, whether the host
+    /// slot is made from the title's record, and the view. The face blend
+    /// read nothing (batch186: its output compressed to black); which of
+    /// those numbers are its textures, and why are they not there?
+    #[cfg(feature = "diagnostics")]
+    fn bake_params(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_PARAMS").is_some_and(|v| v == "1")) {
+            return;
+        }
+        if SAID.fetch_add(1, Ordering::Relaxed) >= 24 {
+            return;
+        }
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in &t.host.user_data {
+                if u.root != RootType::Table {
+                    continue;
+                }
+                let index = self.user_value(false, u.slot, u.root, u.dword) / 32;
+                let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+                    continue;
+                };
+                let Some((address, len)) = crate::descriptor::host::buffer_range(&view) else {
+                    continue;
+                };
+                if len == 0 || len > 64 << 10 {
+                    continue;
+                }
+                let mut words = vec![0u32; (len / 4) as usize];
+                crate::host::copy_mapped(words.as_mut_ptr().cast(), address as *const u8, words.len() * 4, false);
+                let mut named = Vec::new();
+                for (at, &w) in words.iter().enumerate() {
+                    if w == 0 || w >= host.count() {
+                        continue;
+                    }
+                    let Some(handle) = heap.handle(w) else {
+                        continue;
+                    };
+                    let Some(v) = crate::descriptor::view(handle) else {
+                        continue;
+                    };
+                    let texture = crate::descriptor::host::is_texture_view(&v);
+                    let made = host.made_from(w, handle);
+                    let text: String = format!("{v:?}").chars().take(110).collect();
+                    named.push(format!("[{at}]={w} tex={texture} made={made} {text}"));
+                }
+                let head: Vec<String> = words.iter().take(48).map(|w| format!("{w:x}")).collect();
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    shader = %stage.shader.hash,
+                    slot = index,
+                    address = format_args!("{address:#x}"),
+                    len,
+                    dwords_head = head.join(" "),
+                    named = ?named,
+                    "bake params: a bake draw's parameter buffer and the view-heap slots its dwords name (VICTORY_BAKE_PARAMS=1)"
+                );
+            }
         }
     }
 
