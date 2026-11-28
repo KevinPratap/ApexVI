@@ -163,6 +163,15 @@ pub fn slot_reads() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_READS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_FAULT_SITES=1`: the fault notes of accesses by address
+/// (`shader.rs` `SLOT_FAULTS`) carry the offset of the instruction that
+/// asked: pages in the first half of the list, offsets in the second.
+/// Diagnostic, opt-in; part of the translation.
+pub fn fault_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULT_SITES").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_BVH_LOOP_LIMIT=<n>`: the iteration limit of the structure
 /// builder's loops (programs with a spilled user-data table) instead of a
 /// compute program's 4,096. Opt-in; part of the translation.

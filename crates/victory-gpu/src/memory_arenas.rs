@@ -113,6 +113,24 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// [`FAULTS`] and [`FAULTS_ALL`], or `VICTORY_BVH_FAULTS_FRAME` and
+/// `VICTORY_BVH_FAULTS_ALL` (opt-in). With the builder's reads by address
+/// now mostly at real title memory (batch194's fault sites: 5062bc7a's
+/// two loads at 0x204 and 0x598, some 240 pages a frame such as
+/// 0x66f720000), the run's 2,048 are taken in the first seconds and every
+/// page after reads zeros for good.
+fn fault_caps() -> (usize, usize) {
+    static CAPS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let n = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let caps = (n("VICTORY_BVH_FAULTS_FRAME", FAULTS), n("VICTORY_BVH_FAULTS_ALL", FAULTS_ALL));
+        if caps != (FAULTS, FAULTS_ALL) {
+            tracing::info!(per_frame = caps.0, in_all = caps.1, "title memory by address: pages taken from faults, at most (VICTORY_BVH_FAULTS_FRAME/_ALL)");
+        }
+        caps
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -667,7 +685,17 @@ impl Memory {
         #[cfg(feature = "diagnostics")]
         fault_stages::take();
         let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
+        // `VICTORY_BVH_FAULT_SITES=1`: the second half holds instruction
+        // offsets, not pages (cleared by `fault_stages`, or here).
+        let sites = victory_shader::emit::fault_sites();
+        let half = MEMORY_FAULTS as usize / 2;
+        if sites {
+            for i in half..MEMORY_FAULTS as usize {
+                // SAFETY: inside the faults' mapping.
+                unsafe { self.faults.1.add(i).write_volatile(0) };
+            }
+        }
+        for i in 1..if sites { half } else { MEMORY_FAULTS as usize } {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
             let at = unsafe { self.faults.1.add(i) };
@@ -685,7 +713,8 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            let (per_frame, in_all) = fault_caps();
+            if made < per_frame && self.faulted < in_all && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
@@ -1381,8 +1410,15 @@ pub(crate) mod fault_stages {
         let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = s.as_mut() else { return };
         s.frames += 1;
+        // `VICTORY_BVH_FAULT_SITES=1`: pages in the first half, the asking
+        // instruction's offset (plus one) at the same place in the second.
+        let sites = victory_shader::emit::fault_sites();
+        let half = MEMORY_FAULTS as usize / 2;
+        static SITES: Mutex<Option<HashMap<(usize, u32), (u64, u64)>>> = Mutex::new(None);
+        let mut by_site = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let by_site = by_site.get_or_insert_with(HashMap::new);
         for r in 0..REGIONS {
-            for i in 1..MEMORY_FAULTS as usize {
+            for i in 1..if sites { half } else { MEMORY_FAULTS as usize } {
                 let at = (s.data as *mut u32).wrapping_add(r * MEMORY_FAULTS as usize + i);
                 // SAFETY: inside the mapping; a number missed now comes again.
                 let page = unsafe { at.read_volatile() };
@@ -1393,8 +1429,29 @@ pub(crate) mod fault_stages {
                     }
                     // SAFETY: as above.
                     unsafe { at.write_volatile(0) };
+                    if sites {
+                        let site_at = at.wrapping_add(half);
+                        // SAFETY: as above.
+                        let site = unsafe { site_at.read_volatile() };
+                        // SAFETY: as above.
+                        unsafe { site_at.write_volatile(0) };
+                        let e = by_site.entry((r, site.wrapping_sub(1))).or_insert((0, u64::from(page) * PAGE));
+                        e.0 += 1;
+                    }
                 }
             }
+        }
+        if sites && s.frames.is_multiple_of(300) {
+            let mut rows: Vec<(u64, String)> = by_site
+                .iter()
+                .map(|(&(r, site), &(n, page))| {
+                    let name = s.names.get(r).map_or("(others)", |x| x.as_str());
+                    (n, format!("{name}@{site:#x}: {:.1}/frame e.g. {page:#x}", n as f64 / s.frames as f64))
+                })
+                .collect();
+            rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let rows: Vec<String> = rows.into_iter().take(24).map(|r| r.1).collect();
+            tracing::info!(frames = s.frames, "title memory by address: empty pages by program and instruction: {}", rows.join(" | "));
         }
         if s.frames.is_multiple_of(300) {
             let mut rows: Vec<String> = Vec::new();

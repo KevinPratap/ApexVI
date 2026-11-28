@@ -6,6 +6,12 @@
 
 use super::*;
 
+thread_local! {
+    /// The byte offset of the instruction being lowered, for the fault
+    /// notes' sites (`VICTORY_BVH_FAULT_SITES=1`; set by `Lower::inst`).
+    pub(super) static FAULT_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Lower<'a> {
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
@@ -57,7 +63,11 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
+        // `VICTORY_BVH_FAULT_SITES=1`: pages in the first half, and at the
+        // same place in the second half the byte offset (plus one) of the
+        // instruction that asked (`FAULT_SITE`).
+        let sites = super::super::fault_sites();
+        let places = k(self, if sites { MEMORY_FAULTS / 2 - 1 } else { MEMORY_FAULTS - 1 });
         let place = self.s.m.bin(c, Bin::URem, page, places);
         let one = k(self, 1);
         let place = self.s.m.bin(c, Bin::Add, place, one);
@@ -75,6 +85,20 @@ impl<'a> Lower<'a> {
             140,
             &[faults, place, iu, page, iu, iu, iu, mask, align],
         );
+        if sites {
+            let half = k(self, MEMORY_FAULTS / 2 * 4);
+            let at = self.s.m.bin(c, Bin::Add, place, half);
+            let at = self.s.m.select(c, missing, at, zero);
+            let site = k(self, FAULT_SITE.get() + 1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, at, iu, site, iu, iu, iu, mask, align],
+            );
+        }
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
