@@ -1189,6 +1189,15 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // The title address of the builder's root view `slot` (RT, from
+        // Belobug draw.rs): its accesses go by address (`Lower::root_memory`).
+        if kind == victory_shader::emit::USER_ROOT_ADDRESS || kind == victory_shader::emit::USER_ROOT_ADDRESS + 1 {
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) if kind == victory_shader::emit::USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address)) => (address >> 32) as u32,
+                _ => 0,
+            };
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).

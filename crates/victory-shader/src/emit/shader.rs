@@ -80,6 +80,13 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// parts, each with the groups before it here. Asked for by compute programs
 /// that are told the x number alone (the one-dimensional ones).
 pub const USER_GROUP_BASE: u32 = 0x104;
+/// In a program with a spilled user-data table (the ray-traced structure
+/// builder): the low 32 bits of the title address of root view `slot`;
+/// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. The builder's accesses
+/// through its root views go by address (`Lower::root_memory`). From
+/// Belobug/VIctory-Belobug-AMD (their 0x104; 0x108 here, our 0x104 is
+/// [`USER_GROUP_BASE`]).
+pub const USER_ROOT_ADDRESS: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
