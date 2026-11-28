@@ -751,6 +751,20 @@ fn pass_timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// `VICTORY_RECHECK_STEP=<n>`: along the ladder above, a texture picked by index
+/// is looked at every `n` frames instead of only at the ladder's steps (opt-in).
+/// Of 221 such textures the title changed with nothing to tell of it in run
+/// batch166, the ladder found 58 only 56 frames and 15 only 176 frames after
+/// their upload: about 9 and 30 s at 6 fps of a stale or half-written texture
+/// on screen (the diner waitress's speckled face, wrong patches on clothes).
+/// Each look reads the 48 KiB fingerprint.
+fn recheck_step() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_RECHECK_STEP").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 0)
+    })
+}
+
 /// `VICTORY_RECHECK_LATER`: once the ladder above ends, how many frames later
 /// the memory of a texture picked by index is looked at again, and again, for
 /// the rest of the run (0, the default, keeps the old end: never again).
@@ -2400,7 +2414,16 @@ impl State {
                         let step = looks & 0x7f;
                         match RECHECK_FRAMES.get(usize::from(step) + 1) {
                             Some(wait) => {
-                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, step + 1, uploaded)
+                                // `VICTORY_RECHECK_STEP`: looks every so many frames until
+                                // the ladder's next look is due, then on up the ladder.
+                                let (wait, next) = match recheck_step() {
+                                    Some(n) => {
+                                        let due = uploaded + RECHECK_FRAMES[..=usize::from(step) + 1].iter().sum::<u64>();
+                                        (n, if frame + n >= due { step + 1 } else { step })
+                                    }
+                                    None => (*wait, step + 1),
+                                };
+                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, next, uploaded)
                             }
                             None => {
                                 // The ladder's end: done, or (VICTORY_RECHECK_LATER) a
