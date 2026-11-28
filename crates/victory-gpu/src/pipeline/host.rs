@@ -91,7 +91,50 @@ impl Default for GraphicsState {
     }
 }
 
+/// Whether `format` (DXGI) is an integer one (`_UINT`/`_SINT`), which D3D12
+/// refuses to blend.
+fn integer_format(format: DXGI_FORMAT) -> bool {
+    matches!(format.0, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
+}
+
+/// Whether blending is left off for integer render targets
+/// (`VICTORY_INT_TARGET_NO_BLEND=1`; off by default): the console blends
+/// nothing into an integer target and lets the state say otherwise; D3D12
+/// refuses the pipeline ("The parameter is incorrect"). The title's mesh
+/// pipeline `f5e50eb2108c425b` + pixel `ce3f0432a08f1d35` (targets R32_FLOAT,
+/// R8G8B8A8_UNORM, R8_UINT, blending on all three) was refused and its draws
+/// dropped in the opening cutscene's diner (batch125/126).
+fn int_target_no_blend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INT_TARGET_NO_BLEND").is_some_and(|v| v == "1"))
+}
+
 impl GraphicsState {
+    /// The blend state as the host takes it: with
+    /// [`int_target_no_blend`], blending and logic ops off for integer
+    /// targets; otherwise as the title gave it.
+    pub(crate) fn host_blend(&self) -> D3D12_BLEND_DESC {
+        let mut blend = self.blend;
+        if !int_target_no_blend() {
+            return blend;
+        }
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        for i in 0..n {
+            if integer_format(self.targets.RTFormats[i]) {
+                // Without independent blending every target takes the first
+                // one's state: make it independent so the others keep theirs.
+                if !blend.IndependentBlendEnable.as_bool() && blend.RenderTarget[0].BlendEnable.as_bool() {
+                    blend.IndependentBlendEnable = true.into();
+                    for j in 1..8 {
+                        blend.RenderTarget[j] = blend.RenderTarget[0];
+                    }
+                }
+                blend.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+        blend
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -594,7 +637,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                    tracing::warn!(error = %e, ?shaders, state = %state, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
                 }
@@ -639,7 +682,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: g.blend,
+            BlendState: g.host_blend(),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -886,7 +929,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
@@ -905,7 +948,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
@@ -1120,7 +1163,7 @@ mod tests {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(&vs),
             PS: code(&ps),
-            BlendState: g.blend,
+            BlendState: g.host_blend(),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
