@@ -1358,8 +1358,18 @@ pub(crate) static CLEAN_SKIPS: [std::sync::atomic::AtomicU64; 2] =
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
+///
+/// `VICTORY_FINGERPRINT_FULL=1`: of all of it, whatever its size (opt-in).
+/// The three windows miss bytes the title writes elsewhere in a texture
+/// after its upload (its own GPU copies tell the host nothing): a face
+/// whose skin texture was uploaded half filled kept patches of another
+/// texture's bytes (speckles) and of zeros (flat skin) for the rest of the
+/// cutscene (the diner waitress, runs batch166-180).
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    const CHUNK: usize = 1 << 20;
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let full = *FULL.get_or_init(|| std::env::var_os("VICTORY_FINGERPRINT_FULL").is_some_and(|v| v == "1"));
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1367,13 +1377,20 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let mut hasher = blake3::Hasher::new();
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
+        read.resize((3 * WINDOW).max(if full { CHUNK } else { 0 }), 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             hasher.update(&read[..bytes]);
         };
-        if len <= 3 * WINDOW {
+        if full {
+            let mut from = 0;
+            while from < len {
+                let bytes = CHUNK.min(len - from);
+                take(from, bytes);
+                from += bytes;
+            }
+        } else if len <= 3 * WINDOW {
             take(0, len);
         } else {
             take(0, WINDOW);
