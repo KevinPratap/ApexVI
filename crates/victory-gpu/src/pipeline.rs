@@ -379,19 +379,16 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     let Ok(c) = Container::parse(&shader.container) else {
         return false;
     };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    let programs = c.part(FourCC::DXIL).and_then(|part| victory_shader::native_programs(part.data).ok());
+    let builder = programs.as_ref().is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled));
+    #[cfg(feature = "diagnostics")]
+    if builder && let Some(programs) = &programs {
+        let waves: Vec<bool> = programs.iter().map(|p| p.wave64).collect();
+        tracing::info!(hash = %shader.hash, wave64 = ?waves, "a builder stage's programs, by wave width");
+    }
+    builder
 }
 
-/// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
-/// stays in the host's copies and is not copied back into title memory. A
-/// check for a first run of the whole builder: a stage that stores where
-/// it should not can then not reach the title's own objects (run 98), and
-/// the programs that walk the structures read the host's copies anyway.
-/// shortcut: not a way to run: the title also reads results back (sizes,
-/// counters) and gets none, and a copy's pages are overwritten from title
-/// memory when the title writes them.
 /// `VICTORY_BVH_BACK_SIZES=1`: of the structure builder's stages, only its
 /// programs of one thread (those that store a structure's size or a count
 /// the title reads back) store into title memory; the rest stay in the host's
@@ -404,6 +401,14 @@ pub(crate) fn builder_back_sizes_only(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BACK_SIZES").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
+/// stays in the host's copies and is not copied back into title memory. A
+/// check for a first run of the whole builder: a stage that stores where
+/// it should not can then not reach the title's own objects (run 98), and
+/// the programs that walk the structures read the host's copies anyway.
+/// shortcut: not a way to run: the title also reads results back (sizes,
+/// counters) and gets none, and a copy's pages are overwritten from title
+/// memory when the title writes them.
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -495,6 +500,40 @@ pub(crate) fn walk_held(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// `VICTORY_BVH_TRACE=1`: by builder stage, how often it is dispatched, with
+/// what flags and group counts, and how often with no groups at all; the
+/// table is logged every 20,000 builder dispatches.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn builder_census(this: This, groups: [u32; 3], flags: u32) {
+    use std::collections::HashMap;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1")) || !is_builder(this) {
+        return;
+    }
+    static TABLE: std::sync::Mutex<Option<(u64, HashMap<String, (u64, u64, u32, [u32; 3], [u32; 3])>)>> =
+        std::sync::Mutex::new(None);
+    let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, table) = t.get_or_insert_with(Default::default);
+    *n += 1;
+    let e = table.entry(pipeline(this).shaders[0].hash.clone()).or_insert((0, 0, 0, [0; 3], [0; 3]));
+    e.0 += 1;
+    if groups.contains(&0) {
+        e.1 += 1;
+    }
+    e.2 |= flags;
+    e.3 = groups;
+    e.4 = std::array::from_fn(|i| e.4[i].max(groups[i]));
+    if n.is_multiple_of(20_000) {
+        let mut rows: Vec<_> = table.iter().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.0));
+        let text: Vec<String> = rows
+            .iter()
+            .map(|(h, (c, z, f, last, most))| format!("{h} x{c} empty {z} flags {f:#x} last {last:?} most {most:?}"))
+            .collect();
+        tracing::info!(dispatches = *n, stages = rows.len(), "bvh trace: builder stages: {}", text.join(" | "));
+    }
 }
 
 /// A stage of the builder was dropped after all: none runs from here on.
@@ -747,6 +786,7 @@ fn hand_out(
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(n = b.pipelines.len() + 1, hash = %shaders[0].hash, "a stage of the ray-tracing structure builder");
         b.pipelines.push(host.clone());
         b.whole = false;
     }
