@@ -317,6 +317,25 @@ impl Memory {
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
+            // Diagnostics: why, for the first 40.
+            #[cfg(feature = "diagnostics")]
+            {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+                    let watched = crate::watch::writes(at, at + PAGE as usize, true).is_some();
+                    let buffer = crate::shadow::in_buffer(page * PAGE, PAGE).is_some();
+                    let views = crate::descriptor::host::spans_around(page * PAGE).len();
+                    tracing::info!(
+                        page = format_args!("{:#x}", page * PAGE),
+                        committed,
+                        watched,
+                        in_title_buffer = buffer,
+                        texture_views_over = views,
+                        "title memory by address: a page the builder asked for is turned down for good"
+                    );
+                }
+            }
         }
         ours
     }
