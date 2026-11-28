@@ -3947,8 +3947,87 @@ struct Entry {
 /// Title buffers by (start address, resource), with their copy once made.
 static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+/// Counts the times anything held [`BUFFERS`] in a way that may have
+/// changed it: raised by every [`buffers`] taker as it lets go (while it
+/// still holds the lock), and by [`lookup`] when it makes a copy. A
+/// [`find_cache`] answer stands only while this has not moved.
+static BUFFERS_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// [`BUFFERS`] held; counts a change ([`BUFFERS_CHANGES`]) when let go.
+struct Buffers(std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>>);
+
+impl std::ops::Deref for Buffers {
+    type Target = BTreeMap<(u64, usize), Entry>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Buffers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        // Before the guard itself goes (fields drop after this): the count
+        // moves while the map is still held, so one read under the lock
+        // names exactly the map that was seen.
+        BUFFERS_CHANGES.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn buffers() -> Buffers {
+    Buffers(BUFFERS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether [`lookup`] answers a recording thread from that thread's own
+/// recent answers while the buffer map has not changed since
+/// (`VICTORY_FIND_CACHE=1`; off by default).
+///
+/// Profile batch112 (adopted set, cell-sunset, 7.4 fps): the title's six
+/// recording threads spent ~39 % of `draw::State::bind` in
+/// `descriptor::host::buffer_copy` -> `find` -> `lookup`, and ~60 % of that
+/// queued on the one [`BUFFERS`] mutex (futex waits and spins), for an
+/// answer that almost always names a copy that is already there.
+fn find_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FIND_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// One remembered [`lookup`] answer: (address, end, any) asked, the
+/// [`BUFFERS_CHANGES`] count it was found at, and the copy (weakly: a
+/// copy let go must go, whatever a thread remembers).
+type FindAnswer = (u64, u64, bool, u64, std::sync::Weak<Shadow>);
+
+const FIND_SLOTS: usize = 256;
+
+thread_local! {
+    static FIND_ANSWERS: std::cell::RefCell<Vec<Option<FindAnswer>>> =
+        std::cell::RefCell::new(vec![None; FIND_SLOTS]);
+}
+
+fn find_slot(address: u64, end: u64, any: bool) -> usize {
+    let h = (address >> 4) ^ (end >> 4).rotate_left(17) ^ u64::from(any);
+    (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize % FIND_SLOTS
+}
+
+fn find_remembered(address: u64, end: u64, any: bool) -> Option<Arc<Shadow>> {
+    let now = BUFFERS_CHANGES.load(Ordering::Acquire);
+    FIND_ANSWERS.with(|answers| {
+        let answers = answers.borrow();
+        match &answers[find_slot(address, end, any)] {
+            Some((a, e, y, at, shadow)) if *a == address && *e == end && *y == any && *at == now => shadow.upgrade(),
+            _ => None,
+        }
+    })
+}
+
+fn find_remember(address: u64, end: u64, any: bool, at: u64, shadow: &Arc<Shadow>) {
+    FIND_ANSWERS.with(|answers| {
+        answers.borrow_mut()[find_slot(address, end, any)] = Some((address, end, any, at, Arc::downgrade(shadow)));
+    });
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -4414,6 +4493,25 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    if find_cache() {
+        if let Some(shadow) = find_remembered(address, end, any) {
+            return Some(shadow);
+        }
+        // The usual answer, a copy already made, read without counting a
+        // change (nothing here changes the map); anything else takes the
+        // way below, which counts one.
+        let map = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let found = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .and_then(|(_, e)| e.shadow.clone());
+        if let Some(shadow) = found {
+            find_remember(address, end, any, BUFFERS_CHANGES.load(Ordering::Acquire), &shadow);
+            return Some(shadow);
+        }
+    }
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
