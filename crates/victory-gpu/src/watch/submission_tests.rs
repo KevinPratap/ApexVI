@@ -95,7 +95,7 @@ fn a_submission_journals_writes_in_holes_and_only_caches_requested_pieces() {
         (gap as *mut u8).write_volatile(1)
     };
     ask_reservations(&mut j, &pieces);
-    let before = j.asked;
+    let before = j.ahead_asked;
     for _ in 0..2 {
         assert_eq!(
             cached(&j, first, first + 1),
@@ -104,8 +104,8 @@ fn a_submission_journals_writes_in_holes_and_only_caches_requested_pieces() {
     }
     assert!(cached(&j, first + 2, first + 3).is_none());
     assert_eq!(
-        j.written[&(gap / PAGE)],
-        before,
+        j.notes.range(gap / PAGE, gap / PAGE + 1),
+        [(gap / PAGE, before)],
         "the reset in the gap was journalled"
     );
     assert_eq!(
@@ -122,13 +122,16 @@ fn a_submission_journals_writes_in_holes_and_only_caches_requested_pieces() {
         (right as *mut u8).write_volatile(2)
     };
     ask_reservations(&mut j, &pieces);
-    assert!(j.asked > before);
+    assert!(j.ahead_asked > before);
     for p in [first, right / PAGE] {
-        assert_eq!(cached(&j, p, p + 1), Some((j.asked, vec![(p, j.asked)])));
+        assert_eq!(
+            cached(&j, p, p + 1),
+            Some((j.ahead_asked, vec![(p, j.ahead_asked)]))
+        );
     }
     assert_eq!(
-        j.written[&(gap / PAGE)],
-        before,
+        j.notes.range(gap / PAGE, gap / PAGE + 1),
+        [(gap / PAGE, before)],
         "no repeated report after the reset"
     );
     assert_eq!(
@@ -157,7 +160,7 @@ fn writes_racing_the_reset_are_in_this_submission_or_the_next() {
             start.wait();
             ask_reservations(&mut j, &pieces);
         });
-        let racing = j.asked;
+        let racing = j.ahead_asked;
         ask_reservations(&mut j, &pieces);
         for (page, end) in pieces {
             let (_, seen) = cached(&j, page, end).unwrap();
@@ -207,7 +210,7 @@ fn a_piece_crossing_the_allocation_cannot_hide_a_watched_piece_inside_it() {
     assert!(cached(&j, first, first + 3).is_none());
     assert_eq!(
         cached(&j, first + 1, first + 2),
-        Some((j.asked, vec![(first + 1, j.asked)]))
+        Some((j.ahead_asked, vec![(first + 1, j.ahead_asked)]))
     );
 }
 

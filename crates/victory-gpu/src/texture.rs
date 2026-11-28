@@ -50,6 +50,12 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
+    /// Whether a guard (and the copy's skip below) may stand for this
+    /// texture's contents: not for the title's video picture planes
+    /// (`VICTORY_VIDEO_PLANES=1`, ported from foxhound/VIctory-NVIDIA
+    /// 77e13a97), which the decoder writes through another view of the same
+    /// pages, so the ring of frames showed earlier ones again.
+    guard_view: bool,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -672,6 +678,13 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    // The list's first look at it answers first: a texture hundreds of
+    // draws sample this list takes the host-written set's lock once, not
+    // once a draw (Marvisak/VIctory #3484 keeps a cached bit where the
+    // scan would take it).
+    if !list.first_use(resource as usize) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -679,7 +692,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written || !list.first_use(resource as usize) {
+    if host_written {
         return;
     }
     let Some(staging) = staging(resource, texture) else {
@@ -716,8 +729,11 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
-    // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // frame was recorded before that check). Not for a video's picture
+    // plane (`guard_view` false, `VICTORY_VIDEO_PLANES=1`): its copy is
+    // recorded here, taking what the check puts in the staging buffer at
+    // this list's submission.
+    if staging.guard_view && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -994,14 +1010,47 @@ impl Staging {
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
-    /// since the last time (and is mapped at all).
+    /// since the last time (and is mapped at all). With [`bindless_fast`],
+    /// a staging buffer the guards all say is clean, and that no later
+    /// asking reported a write of, is left alone without the check
+    /// (Marvisak/VIctory #3484).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let read = self.refresh_now();
+        let read = if bindless_fast() {
+            if self.unchanged() {
+                CLEAN_SKIPS[0].fetch_add(1, Relaxed);
+                0
+            } else {
+                CLEAN_SKIPS[1].fetch_add(1, Relaxed);
+                self.refresh_now()
+            }
+        } else {
+            self.refresh_now()
+        };
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// Whether this staging buffer still holds its title memory: nothing
+    /// has been written to a block of it since the guards took them clean,
+    /// and no asking after its last one (`last.asked`, which took every
+    /// write it found) reported a write in its range. Taken under the same
+    /// lock as a refresh, so none of it is under way.
+    ///
+    /// A block's clean bit is set only when a guard finds it unwritten and
+    /// makes it read-only, and cleared before it is made writable, mapped
+    /// anew or forgotten; a write faults and clears it. A write another
+    /// asking took and re-guarded (its journal number newer than
+    /// `last.asked`) is not skipped either.
+    fn unchanged(&self) -> bool {
+        let size = self.layout.size as usize;
+        let start = self.memory as usize;
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.asked != 0
+            && !self.dirty.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::watch::texture_unchanged(start, size, last.asked)
     }
 
     /// Returns the bytes of title memory read.
@@ -1288,6 +1337,22 @@ pub(crate) fn texture_changing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CHANGING").is_some_and(|v| v == "1"))
 }
+
+/// Whether a staging buffer with nothing written to its memory since it
+/// was last taken skips its check at submission (`VICTORY_BINDLESS_FAST=1`;
+/// off by default). Ported from Marvisak/VIctory #3484 (Desamodeth): the
+/// cached dirty bit it keeps per viewed texture is here the guards' clean
+/// bits ([`crate::watch::clean_blocks`], maintained by this switch too),
+/// with the write journal for a write another asking already took.
+pub(crate) fn bindless_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BINDLESS_FAST").is_some_and(|v| v == "1"))
+}
+
+/// With [`bindless_fast`], since the last frame line: refreshes skipped as
+/// unchanged, and those that checked anew.
+pub(crate) static CLEAN_SKIPS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
@@ -1593,6 +1658,20 @@ fn make_staging(
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    // Port of foxhound/VIctory-NVIDIA 77e13a97 ("the intro video without
+    // flicker"): a software-decoded movie's picture planes are linear,
+    // single-level R8 textures the decoder writes through another view of
+    // the same pages, which the guard on the sampled view does not see. With
+    // `VICTORY_VIDEO_PLANES=1` such a plane always records its copy, so the
+    // ring of three frames cannot re-show earlier ones (colour ghosts).
+    static PLANES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let video_planes = *PLANES.get_or_init(|| std::env::var_os("VICTORY_VIDEO_PLANES").is_some_and(|v| v == "1"));
+    let guard_view = !(video_planes
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1
+        && layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR);
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         u32::from(d.MipLevels)
     } else {
@@ -1636,6 +1715,7 @@ fn make_staging(
         first: crate::resource::levels_left_off(&desc, &d),
         bytes: total,
         memory,
+        guard_view,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),

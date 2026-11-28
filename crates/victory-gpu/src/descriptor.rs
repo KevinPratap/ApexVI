@@ -318,14 +318,30 @@ pub(crate) fn sync_line(frames: f64) {
     if pages == 0 {
         return;
     }
+    // The dense census's own counters (VICTORY_SYNC_CENSUS=1): slots that
+    // kept the resource they held (nothing retired), and buffer-view slots
+    // taken out of the texture queue without its lock. Nothing when off.
+    let kept = host::CENSUS_KEPT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let unqueued = host::CENSUS_UNQUEUED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let census = if host::sync_census() {
+        format!(
+            "; of them {:.0} kept the resource they held and {:.0} were not queued for a texture pass \
+             (VICTORY_SYNC_CENSUS=1)",
+            kept as f64 / frames,
+            unqueued as f64 / frames
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
-         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.0} left to the \n         draws that read them through tables (VICTORY_HEAP_SYNC_TABLES=1 mirrors those too), {:.2} ms",
+         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.0} left to the \n         draws that read them through tables (VICTORY_HEAP_SYNC_TABLES=1 mirrors those too), {:.2} ms{}",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
         host::COPIED_TABLED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
-        micros as f64 / 1000.0 / frames
+        micros as f64 / 1000.0 / frames,
+        census
     );
 }
 
@@ -1018,6 +1034,74 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Whether placed views keep only the words their description uses
+/// (`VICTORY_PLACED_PADDING=1`; off by default): the resource
+/// description's padding (words 1 and 13) and the view description's
+/// words its dimension does not use are zero. The title leaves them
+/// unwritten, so the same view came in as a new shape each time, and its
+/// host slot was made again instead of kept. Port of
+/// trustno1-coder/VIctory-NVIDIA PR #58 (4eead678b, 144aca0fa; from
+/// JMAN730/project-flamingo b1e0cd1d by way of Vice-Tay f07e54a and
+/// ce91490), measured there: confetti on the opening cutscene's faces in
+/// 3 of 5 captured frames before, 0 of 8 after.
+fn placed_padding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_PADDING").is_some_and(|v| v == "1"))
+}
+
+/// Only the fields of a placed resource description ([`placed_padding`]):
+/// the dimension (word 0) and alignment through flags (words 2..13).
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if !placed_padding() {
+        return words(desc);
+    }
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a 56-byte ResourceDesc, possibly unaligned.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
+/// A placed view's description with the words its kind does not use set to
+/// zero ([`placed_padding`]). The first ten words are the PC's view
+/// description: for a shader resource view the format, the dimension, the
+/// component mapping, a word of padding (the union starts on 8 bytes) and
+/// the union's six words; for an unordered access view the format, the
+/// dimension and the union's eight words. Each dimension uses only the head
+/// of the union (D3D12_BUFFER_SRV, D3D12_TEX2D_SRV and the like). Words 10
+/// and on (the address and the console's own fields) are kept; an unknown
+/// dimension keeps every word.
+fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
+    let mut d = words(desc)?;
+    if !placed_padding() {
+        return Some(d);
+    }
+    let (start, used) = if unordered {
+        // D3D12_UAV_DIMENSION: unknown, buffer, 1D, 1D array, 2D, 2D array,
+        // 2D MS, 2D MS array, 3D.
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(d[1] as usize).copied())
+    } else {
+        // D3D12_SRV_DIMENSION: unknown, buffer, 1D, 1D array, 2D, 2D array,
+        // 2D MS, 2D MS array, 3D, cube, cube array, acceleration structure.
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(d[1] as usize).copied())
+    };
+    if let Some(used) = used.filter(|_| d[1] != 0) {
+        if !unordered {
+            d[3] = 0;
+        }
+        d[start + used..10].fill(0);
+    }
+    Some(d)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1027,7 +1111,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1038,7 +1122,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1507,5 +1591,92 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+}
+
+/// The host table a half-moving shader gets: `VICTORY_FACE_HALVES=1`
+/// (fxceless/victory-fork PR #927, tippythetaidum; VIctory-NVIDIA
+/// 77e13a97).
+#[cfg(test)]
+mod half_table_tests {
+    use super::*;
+    use crate::object::{S_OK, slot};
+    use victory_shader::{ResourceType, RootType, UsedResource};
+
+    /// What newer titles pass; tests use it throughout, so that reading the
+    /// placement stays inside the value.
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+
+    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+        let extended = Extended(desc, placement);
+        create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// A table made afresh for a draw holds the descriptors its shader
+    /// moves halves through (`HostShader::half_views`), also past the range
+    /// starts its used-resource entries give: with one entry for a range
+    /// from dword 0 and a 16-bit float buffer view at dword 8, the table
+    /// takes two dynamic slots, so the next allocation does not land on the
+    /// view's. (The case avt0m4t48 found in review on #927.)
+    #[cfg(windows)]
+    #[test]
+    fn a_fresh_table_holds_the_half_views_past_its_range_starts() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = device.new_list().expect("a host list");
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 2,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let none = Placement {
+            address: 0,
+            size: 0,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        let title = heap(h);
+        let host_heap = title.host().expect("a host view heap");
+        let (first, second) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        // An R16G16B16A16_FLOAT buffer view of memory in the second slot.
+        let memory = [0u64; 64];
+        let address = memory.as_ptr() as u64;
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut words = [0u32; 16];
+        words[..10].copy_from_slice(&[10, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        words[10] = address as u32;
+        words[11] = (address >> 32) as u32;
+        create_placed_srv(std::ptr::null(), &resource, &words, second);
+        assert!(view(second).as_ref().and_then(host::half_view).is_some());
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, first);
+        let range = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let made = state.tables(&list, &[range], &[], &[(1, 8)], true);
+        let [(1, offset)] = made[..] else {
+            panic!("one fresh table for root parameter 1, not {made:?}");
+        };
+        assert_ne!(offset, u32::MAX, "the table found no dynamic slots");
+        let next = host_heap.dynamic(1).expect("a dynamic slot");
+        host_heap.release(next, 1);
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        assert_eq!(
+            next,
+            offset / 32 + 2,
+            "the next allocation took the table's second slot"
+        );
     }
 }

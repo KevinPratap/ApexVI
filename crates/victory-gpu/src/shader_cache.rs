@@ -74,6 +74,13 @@ fn build() -> [u8; 32] {
     }
     h.update(&victory_shader::emit::translation_fingerprint());
     h.update(include_bytes!("shader_cache.rs"));
+    // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+    // bytes. Only when on, so the translations cached without it keep their
+    // key (the translator's own fingerprint already folds in its value at
+    // run time; this keeps the host's side of the switch on the key too).
+    if victory_shader::emit::constants_raw() {
+        h.update(b"VICTORY_PORT_CBV=1");
+    }
     *h.finalize().as_bytes()
 }
 
@@ -263,7 +270,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs, &s.root_cbv_srvs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
@@ -278,6 +285,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         ] {
             word(&mut out, value);
         }
+    }
+    word(&mut out, s.half_views.len() as u32);
+    for &(slot, dword) in &s.half_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
     }
     out
 }
@@ -336,6 +348,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
+    let root_cbv_srvs = r.list()?;
     let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -347,6 +360,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -354,9 +372,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        root_cbv_srvs,
         root_srvs,
         root_uavs,
         root_indexed_views,
+        half_views,
     })
 }
 
@@ -382,6 +402,7 @@ mod tests {
                 0,
             ])],
             root_cbvs: vec![2],
+            root_cbv_srvs: vec![4],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
             root_indexed_views: vec![RootIndexedView {
@@ -391,6 +412,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            half_views: vec![(0, 8), (4, 0)],
         }
     }
 

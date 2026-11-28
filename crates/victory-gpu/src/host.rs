@@ -1584,7 +1584,7 @@ impl Drop for Counted {
 /// A chunk of upload memory for lists' scratch data: the buffer, its
 /// mapping and its host GPU address.
 struct Chunk {
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
 }
@@ -1683,7 +1683,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
-        _buffer: buffer,
+        buffer,
         data: data as usize,
         gpu,
     })
@@ -2138,6 +2138,11 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// With `VICTORY_UPLOAD_QUEUE=1` ([`crate::upload`]): the submission's
+    /// snapshot, its transfer on the copy queue, and where its bytes lie in
+    /// the buffer the direct queue copies from. Alive until the submission
+    /// has run (`Host::card_done`).
+    upload: Option<crate::upload::Plan>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4741,12 +4746,42 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut mask_tables: Vec<ID3D12Resource> = Vec::new();
-        // The changed bytes through the copy queue (`VICTORY_QUEUE2` bit
-        // 2): the landing buffer they are in, in the order of `dirty`'s
-        // ranges, once the direct queue has waited. `None`: straight from
-        // the PC's memory on the direct queue, as before.
+        // The changed bytes through a copy queue of their own
+        // (`VICTORY_UPLOAD_QUEUE=1`, `crate::upload`): taken into a private
+        // snapshot first, because these CPU sides are refreshed again by
+        // later submissions while the copy runs. The copy queue moves the
+        // snapshot into the card's memory, and the direct queue waits for
+        // it and copies from there in its order, as below with the landing
+        // buffers. `None`: straight from the PC's memory, as before.
+        // Only the plain ranges go this way; the masked pass stays.
+        let mut uploaded: Option<crate::upload::Plan> = None;
         let mut landed: Option<ID3D12Resource> = None;
-        if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
+        if crate::upload::on() {
+            let bytes: u64 = dirty
+                .iter()
+                .flat_map(|(_, ranges, _)| ranges.iter().map(|&(a, b)| (b - a) as u64))
+                .sum();
+            if bytes > 0 {
+                let sources: Vec<crate::upload::Source> = dirty
+                    .iter()
+                    .map(|(shadow, ranges, _)| crate::upload::Source {
+                        data: shadow.card_data(),
+                        len: shadow.card_sides().map_or(0, |(_, _, size)| size),
+                        runs: ranges,
+                    })
+                    .collect();
+                let mut snapshot = |size: u64| self.upload_buffer(size);
+                let mut bounce = |size: u64| self.uav_buffer(size);
+                // SAFETY: the CPU sides' mappings live as long as their
+                // copies (held in the plan), and the ranges lie inside them
+                // (checked by `take`). The submitting thread alone refreshes
+                // them, and is here.
+                uploaded = unsafe { crate::upload::take(&self.device, &self.queue, &sources, &mut snapshot, &mut bounce) };
+                if uploaded.is_none() {
+                    crate::upload::fallback();
+                }
+            }
+        } else if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
             let bytes: u64 = dirty
                 .iter()
                 .filter(|(shadow, _, _)| shadow.carded())
@@ -4803,17 +4838,29 @@ impl Host {
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
                     // Where the next range lies in the landing buffer.
                     let mut at = 0u64;
-                    for (shadow, ranges, masks) in &dirty {
+                    // Where the next sent range is in the upload's runs.
+                    let mut taken = 0usize;
+                    for (i, (shadow, ranges, masks)) in dirty.iter().enumerate() {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
                         // the masked pass's entries, alive until the plan is done
                         let masked = card_masked_entries(self, masks, &mut mask_tables);
                         for &(a, b) in ranges {
-                            match &landed {
-                                Some(landing) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
-                                None => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
+                            match (&uploaded, &landed) {
+                                // The snapshot's bytes, where `crate::upload`
+                                // put them in the bounce buffer.
+                                (Some(up), _) => match up.runs(i).get(taken) {
+                                    Some(&(from, in_bounce, n)) => {
+                                        debug_assert_eq!(from, a, "upload runs align with the sent ranges");
+                                        list.CopyBufferRegion(&shadow.buffer, a as u64, up.source(), in_bounce, n);
+                                    }
+                                    None => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
+                                },
+                                (None, Some(landing)) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
+                                (None, None) => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
                             }
+                            taken += 1;
                             at += (b - a) as u64;
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
@@ -4894,6 +4941,7 @@ impl Host {
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            upload: uploaded,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5030,6 +5078,12 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        // The submission has run: the copy queue's read of its snapshot and
+        // the direct queue's reads of the bounce buffer are done, and the
+        // slot may be used again (before the early return below).
+        if let Some(upload) = plan.upload {
+            crate::upload::give_back(upload);
+        }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
@@ -7225,6 +7279,12 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
+        self.scratch_raw(len).map(|(_, gpu, data)| (gpu, data))
+    }
+
+    /// [`HostList::scratch`], and the buffer the bytes live in: renderer
+    /// port 5 makes a raw view of a constant buffer's copy on it.
+    pub(crate) fn scratch_raw(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
@@ -7233,8 +7293,8 @@ impl HostList {
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            self.deferred().hold_upload(buffer, len);
-            return Some((gpu, data));
+            self.deferred().hold_upload(buffer.clone(), len);
+            return Some((buffer, gpu, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -7251,10 +7311,14 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+        let (data, gpu, buffer) = (
+            s.chunks[s.current].0.data,
+            s.chunks[s.current].0.gpu,
+            s.chunks[s.current].0.buffer.clone(),
+        );
         let at = s.used;
         s.used += len;
-        Some((gpu + at, (data + at as usize) as *mut u8))
+        Some((buffer, gpu + at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -7704,8 +7768,12 @@ struct Batch {
     /// brought up to date in this submission that no step of ours has
     /// written since.
     current: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// Staging buffers (by address) refreshed since the last title write.
-    textures: std::collections::HashSet<usize>,
+    /// Staging buffers (by address) refreshed since the last title write:
+    /// up to eight in a plain list, and a set beyond that (most
+    /// submissions have a handful, and a set's first insert allocates;
+    /// Marvisak/VIctory #3484 keeps its per-submission set the same way).
+    textures: Vec<usize>,
+    textures_set: Option<std::collections::HashSet<usize>>,
     /// Staged textures queued for parallel refresh ([`parallel_refresh`]).
     due_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
@@ -7790,14 +7858,39 @@ impl Batch {
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        /// Textures a submission may have before its set is worth the allocation.
+        const FEW: usize = 8;
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        if let Some(set) = self.textures_set.as_mut() {
+            return set.insert(key);
+        }
+        if self.textures.contains(&key) {
+            return false;
+        }
+        if self.textures.len() < FEW {
+            self.textures.push(key);
+            return true;
+        }
+        let mut set: std::collections::HashSet<usize> = std::mem::take(&mut self.textures).into_iter().collect();
+        let new = set.insert(key);
+        self.textures_set = Some(set);
+        new
+    }
+
+    /// The textures checked in this submission are checked again after a
+    /// step that writes title memory (the set, if any, is kept).
+    fn textures_changed(&mut self) {
+        self.textures.clear();
+        if let Some(set) = self.textures_set.as_mut() {
+            set.clear();
+        }
     }
 
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
-        self.textures.clear();
+        self.textures_changed();
         // Where it writes is not known: no copy counts as up to date.
         self.current.clear();
     }
@@ -7808,7 +7901,7 @@ impl Batch {
     /// beside them stays so.
     fn title_wrote(&mut self, at: usize, len: usize) {
         self.flush();
-        self.textures.clear();
+        self.textures_changed();
         let end = at + len;
         self.current.retain(|_, entry| {
             let (from, to) = (entry.1, entry.2);
@@ -8639,6 +8732,14 @@ impl Meter {
         crate::watch::absent_line(frames);
         crate::watch::rest_line(frames);
         crate::watch::bits_line(frames);
+        crate::watch::port_journal_line(frames);
+        if crate::texture::bindless_fast() {
+            let [skipped, checked] =
+                [0, 1].map(|i| crate::texture::CLEAN_SKIPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!(
+                "texture checks skipped as unchanged (VICTORY_BINDLESS_FAST=1): {skipped:.1} a frame, {checked:.1} checked anew"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         if prep_split_configured() {
             static WAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8687,9 +8788,11 @@ impl Meter {
         }
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
+        crate::port_cbv::log(frames);
         late_line(frames);
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
+        crate::upload::line(frames);
         crate::plaincopy::line(frames);
         if let Some(host) = host() {
             host.drain_messages();
@@ -9643,6 +9746,37 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_textures {
+    use super::Batch;
+    use std::sync::Arc;
+
+    /// A submission's textures are kept in a plain list up to eight, and
+    /// repeats are found there as in the set; past eight it is a set, and
+    /// a title write empties whichever is in use.
+    #[test]
+    fn textures_are_kept_without_a_set_until_eight() {
+        let mut batch = Batch::default();
+        let items: Vec<Arc<u8>> = (0..10).map(Arc::new).collect();
+        for (i, item) in items.iter().enumerate().take(8) {
+            assert!(batch.texture_due(item), "first look {i}");
+        }
+        for item in items.iter().take(8) {
+            assert!(!batch.texture_due(item), "a repeat in the list");
+        }
+        assert!(batch.textures_set.is_none(), "no set for eight");
+        for (i, item) in items.iter().enumerate().skip(8) {
+            assert!(batch.texture_due(item), "first look {i}");
+        }
+        assert!(batch.textures_set.is_some(), "a set past eight");
+        assert!(!batch.texture_due(&items[9]), "a repeat in the set");
+        assert!(!batch.texture_due(&items[0]), "the list's entries are in the set");
+        batch.textures_changed();
+        assert!(batch.texture_due(&items[0]), "taken again after a write");
+        assert!(!batch.texture_due(&items[0]));
     }
 }
 

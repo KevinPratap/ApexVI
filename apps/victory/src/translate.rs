@@ -461,7 +461,22 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    // `VICTORY_WAVE_WIDE_ONLY=<hash>,...`: those programs with the wave-wide
+    // form, as a run translates them (`victory_gpu`'s `wide_only`).
+    static WIDE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let wide = WIDE.get_or_init(|| {
+        std::env::var("VICTORY_WAVE_WIDE_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if wide.iter().any(|h| *h == hash) {
+        victory_shader::emit::with_wave_wide(|| translate_programs(&container, programs, &example, t, checks));
+    } else {
+        translate_programs(&container, programs, &example, t, checks);
+    }
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);

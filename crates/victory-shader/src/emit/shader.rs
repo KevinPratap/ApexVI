@@ -136,6 +136,29 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers
+/// are read as raw bytes, a table's through the raw view the host makes at
+/// its slot, a root one as a root SRV, so the host can give the card the
+/// title's bytes where they are (16-byte aligned, which a constant buffer
+/// view cannot take) instead of a copy made at every submission. The host's
+/// views must follow: every slot that holds a constant buffer is a raw view
+/// of its bytes. Part of the translation: the shader cache keys on the
+/// switch.
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -156,6 +179,10 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Renderer port 5: root CBVs read as raw bytes through a root SRV
+    /// ([`constants_raw`]), by root parameter index. The host binds those
+    /// slots' views to the 64 KiB a constant buffer may be read to.
+    pub root_cbv_srvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -215,6 +242,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            root_cbv_srvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,

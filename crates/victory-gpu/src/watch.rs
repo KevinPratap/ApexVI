@@ -24,7 +24,7 @@
 //! system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -75,10 +75,9 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 
 #[derive(Default)]
 struct Journal {
-    /// Numbers the askings; 0 is "never".
-    asked: u64,
-    /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    /// The pages' notes, in parts with locks of their own (renderer port
+    /// #7).
+    notes: Notes,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     stats: AskStats,
@@ -93,11 +92,382 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
-    // with fine_pages: which pieces of each page the last asking found written
-    pieces: BTreeMap<usize, Pieces>,
     // with ask_lean: first pages of ranges the kernel turned down lately, and pre-askings since cleared
     refused: BTreeSet<usize>,
     refused_age: u32,
+}
+
+/// Renderer port #7 (Belobug/VIctory-Belobug-AMD 673be0e): the journal's
+/// notes in parts, each under a lock of its own. A piece is the pages of
+/// `1 << SHARD_SHIFT` (64 MiB of 64 KiB pages); every [`SHARDS`]th piece is
+/// one part.
+const SHARD_SHIFT: u32 = 10;
+/// The parts of the notes: a bit each where a set of parts is named.
+const SHARDS: usize = 64;
+
+fn shard_of(page: usize) -> usize {
+    (page >> SHARD_SHIFT) % SHARDS
+}
+
+/// The parts that hold pages `[first, last)`, a bit each.
+fn shards_of(first: usize, last: usize) -> u64 {
+    if first >= last {
+        return 0;
+    }
+    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+    if b - a + 1 >= SHARDS {
+        return u64::MAX;
+    }
+    (a..=b).fold(0, |m, piece| m | 1 << (piece % SHARDS))
+}
+
+/// The parts that hold `pages`, a bit each.
+fn shards_of_pages(pages: impl IntoIterator<Item = usize>) -> u64 {
+    pages
+        .into_iter()
+        .fold(0, |m, page| m | 1 << shard_of(page))
+}
+
+/// The pieces of pages `[first, last)` in page order, each in one part;
+/// `None` for a range of more pieces than is worth walking (then each part
+/// is looked at once).
+fn shard_pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
+    if first >= last {
+        return Some(Vec::new());
+    }
+    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+    if b - a >= 4 * SHARDS {
+        return None;
+    }
+    Some(
+        (a..=b)
+            .map(|piece| {
+                (
+                    first.max(piece << SHARD_SHIFT),
+                    last.min((piece + 1) << SHARD_SHIFT),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A part of the journal's notes ([`Notes`]).
+struct Shard {
+    /// Page number → the asking that last found it written.
+    written: BTreeMap<usize, u64>,
+    /// With [`fine_pages`]: the pieces of each page the last asking found
+    /// written.
+    pieces: BTreeMap<usize, Pieces>,
+}
+
+impl Shard {
+    const fn new() -> Shard {
+        Shard {
+            written: BTreeMap::new(),
+            pieces: BTreeMap::new(),
+        }
+    }
+
+    /// Page `page` was found written by asking `now`, in the 4 KiB pieces
+    /// of `mask` (`u16::MAX`: the whole page). The asking that had found it
+    /// written before (0: none).
+    ///
+    /// A page's note only goes up: with the journal held alone `now` is the
+    /// newest asking there is, as it always was; noted under the journal
+    /// shared (renderer port #7) another asking with a higher number may
+    /// have noted the page first, and this one's pieces are older than that
+    /// note.
+    fn note(&mut self, page: usize, now: u64, mask: u16) -> u64 {
+        let before = self.written.get(&page).copied().unwrap_or(0);
+        self.written.insert(page, before.max(now));
+        if !fine_pages() {
+            return before;
+        }
+        let e = self.pieces.entry(page).or_insert(Pieces {
+            last: before,
+            older: before,
+            mask: u16::MAX,
+        });
+        if e.last == now {
+            e.mask |= mask;
+        } else if now > e.last {
+            // What was written before stays bounded by the old asking.
+            e.older = e.last;
+            e.last = now;
+            e.mask = mask;
+        } else {
+            // A lower asking noted after a higher one: both masks' pieces
+            // were written after the lower number, so a copy stamped at or
+            // above the higher note copies their union, and one stamped
+            // below copies the whole page (`older` is below it).
+            e.mask |= mask;
+        }
+        before
+    }
+
+    /// Page `page` was written by us at asking `now` (no pieces known: the
+    /// whole page). The asking that had found it written before (0: none).
+    fn set(&mut self, page: usize, now: u64) -> u64 {
+        let before = self.written.get(&page).copied().unwrap_or(0);
+        self.written.insert(page, before.max(now));
+        before
+    }
+}
+
+/// The pages' notes, in [`SHARDS`] parts, each under a lock of its own
+/// (renderer port #7, from Belobug/VIctory-Belobug-AMD 673be0e). Only
+/// reached through [`JOURNAL`]: held alone, its holder changes them with no
+/// part's lock; held shared, a reader reads a part at a time, and who notes
+/// or takes a number that counts holds the parts it touches
+/// ([`Notes::hold`]).
+struct Notes([RwLock<Shard>; SHARDS]);
+
+impl Notes {
+    const fn new() -> Notes {
+        Notes([const { RwLock::new(Shard::new()) }; SHARDS])
+    }
+
+    /// The part of `page`, with the journal held alone.
+    fn shard_mut(&mut self, page: usize) -> &mut Shard {
+        self.0[shard_of(page)]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A part to read, the journal held shared or alone.
+    fn read(&self, shard: usize) -> RwLockReadGuard<'_, Shard> {
+        match self.0[shard].try_read() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.0[shard].read().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+
+    /// See [`Shard::note`]; the journal held alone.
+    fn note(&mut self, page: usize, now: u64, mask: u16) -> u64 {
+        self.shard_mut(page).note(page, now, mask)
+    }
+
+    /// See [`Shard::set`]; the journal held alone.
+    fn set(&mut self, page: usize, now: u64) -> u64 {
+        self.shard_mut(page).set(page, now)
+    }
+
+    /// The notes of pages `[first, last)` in page order. A part at a time.
+    fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        match shard_pieces(first, last) {
+            Some(pieces) => {
+                for (from, to) in pieces {
+                    let s = self.read(shard_of(from));
+                    out.extend(s.written.range(from..to).map(|(&p, &w)| (p, w)));
+                }
+            }
+            None => {
+                for shard in 0..SHARDS {
+                    out.extend(
+                        self.read(shard)
+                            .written
+                            .range(first..last)
+                            .map(|(&p, &w)| (p, w)),
+                    );
+                }
+                out.sort_unstable();
+            }
+        }
+        out
+    }
+
+    /// The pieces noted for the pages of `[first, last)` in page order. A
+    /// part at a time.
+    fn pieces(&self, first: usize, last: usize) -> Vec<(usize, Pieces)> {
+        let mut out = Vec::new();
+        match shard_pieces(first, last) {
+            Some(pieces) => {
+                for (from, to) in pieces {
+                    let s = self.read(shard_of(from));
+                    out.extend(s.pieces.range(from..to).map(|(&p, &v)| (p, v)));
+                }
+            }
+            None => {
+                for shard in 0..SHARDS {
+                    out.extend(
+                        self.read(shard)
+                            .pieces
+                            .range(first..last)
+                            .map(|(&p, &v)| (p, v)),
+                    );
+                }
+                out.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+        out
+    }
+
+    /// The parts `shards` (a bit each), held until dropped: for writing
+    /// (`write`) or reading. Taken in order: whoever waits for a part holds
+    /// only lower ones, so no two holders wait for each other.
+    fn hold(&self, shards: u64, write: bool) -> HeldParts<'_> {
+        let mut held = HeldParts {
+            shards,
+            read: Vec::new(),
+            write: Vec::new(),
+        };
+        let mut m = shards;
+        while m != 0 {
+            let shard = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let lock = &self.0[shard];
+            if write {
+                let guard = match lock.try_write() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let began = std::time::Instant::now();
+                        let g = lock.write().unwrap_or_else(|e| e.into_inner());
+                        if port_journal() {
+                            port7_waited(P7_PART_WAITS, began);
+                        }
+                        g
+                    }
+                };
+                held.write.push(guard);
+            } else {
+                held.read.push(self.read(shard));
+            }
+        }
+        held
+    }
+}
+
+impl Default for Notes {
+    fn default() -> Notes {
+        Notes::new()
+    }
+}
+
+/// Parts of [`Notes`] held ([`Notes::hold`]).
+struct HeldParts<'a> {
+    shards: u64,
+    read: Vec<RwLockReadGuard<'a, Shard>>,
+    write: Vec<RwLockWriteGuard<'a, Shard>>,
+}
+
+impl HeldParts<'_> {
+    /// The place among those held of the part of `page`.
+    fn place(&self, page: usize) -> usize {
+        let shard = shard_of(page);
+        assert!(
+            self.shards >> shard & 1 != 0,
+            "page {page:#x}: its part is not held"
+        );
+        (self.shards & ((1u64 << shard) - 1)).count_ones() as usize
+    }
+
+    fn shard(&self, page: usize) -> &Shard {
+        let at = self.place(page);
+        if self.write.is_empty() {
+            &self.read[at]
+        } else {
+            &self.write[at]
+        }
+    }
+
+    /// See [`Shard::note`]; held for writing.
+    fn note(&mut self, page: usize, now: u64, mask: u16) -> u64 {
+        let at = self.place(page);
+        self.write[at].note(page, now, mask)
+    }
+
+    /// The notes of pages `[first, last)` in page order; their parts held.
+    fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        match shard_pieces(first, last) {
+            Some(pieces) => {
+                for (from, to) in pieces {
+                    out.extend(
+                        self.shard(from)
+                            .written
+                            .range(from..to)
+                            .map(|(&p, &w)| (p, w)),
+                    );
+                }
+            }
+            None => {
+                if self.write.is_empty() {
+                    for s in &self.read {
+                        out.extend(s.written.range(first..last).map(|(&p, &w)| (p, w)));
+                    }
+                } else {
+                    for s in &self.write {
+                        out.extend(s.written.range(first..last).map(|(&p, &w)| (p, w)));
+                    }
+                }
+                out.sort_unstable();
+            }
+        }
+        out
+    }
+}
+
+/// Numbers the askings; 0 is "never". A fresh number is taken holding the
+/// parts it notes or answers for (renderer port #7), so the notes of a
+/// lower number are in before a reader of a higher one looks.
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_asking() -> u64 {
+    ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Renderer port #7's counts since the last line: takings of the journal
+/// alone; of those, waits and nanoseconds; waits for it shared and
+/// nanoseconds; answers noted shared; waits for a notes' part and
+/// nanoseconds.
+static PORT7: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+const P7_ALONE: usize = 0;
+const P7_ALONE_WAITS: usize = 1;
+const P7_READ_WAITS: usize = 3;
+const P7_SHARED_NOTES: usize = 5;
+const P7_PART_WAITS: usize = 6;
+
+fn port7_count(what: usize, n: u64) {
+    PORT7[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A wait of kind `what` (a count, its nanoseconds next to it) that began
+/// then.
+fn port7_waited(what: usize, began: std::time::Instant) {
+    port7_count(what, 1);
+    port7_count(what + 1, began.elapsed().as_nanos() as u64);
+}
+
+/// With [`port_journal`]: per frame, the journal's takings alone and waits
+/// for it, the answers noted shared and waits for a notes' part.
+pub(crate) fn port_journal_line(frames: f64) {
+    if !port_journal() {
+        return;
+    }
+    let c: [u64; 8] = std::array::from_fn(|i| {
+        PORT7[i].swap(0, std::sync::atomic::Ordering::Relaxed)
+    });
+    let per = |i: usize| c[i] as f64 / frames;
+    let ms = |i: usize| c[i] as f64 / 1e6 / frames;
+    tracing::info!(
+        "renderer port #7 (VICTORY_PORT_JOURNAL=1), per frame: the journal taken alone {:.1} times, waited for {:.1} times \
+         ({:.2} ms); waited for it shared {:.1} times ({:.2} ms); {:.1} answers noted shared; waited for a notes' part {:.1} \
+         times ({:.2} ms)",
+        per(P7_ALONE),
+        per(P7_ALONE_WAITS),
+        ms(P7_ALONE_WAITS + 1),
+        per(P7_READ_WAITS),
+        ms(P7_READ_WAITS + 1),
+        per(P7_SHARED_NOTES),
+        per(P7_PART_WAITS),
+        ms(P7_PART_WAITS + 1),
+    );
 }
 
 // a submission's pre-asking leaves out view memory and ranges the kernel turned down lately (VICTORY_ASK_LEAN=1)
@@ -117,7 +487,7 @@ pub(crate) static LEAN_SKIPPED: [std::sync::atomic::AtomicU64; 2] =
 fn lean_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     use std::sync::atomic::Ordering::Relaxed;
     let refused: Vec<bool> = {
-        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut j = journal_mut();
         j.refused_age += 1;
         if j.refused_age >= REFUSED_AGE {
             j.refused_age = 0;
@@ -143,33 +513,22 @@ fn lean_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 
 // notes `page` written at `now` in the pieces of `mask`
 fn note(j: &mut Journal, page: usize, now: u64, mask: u16) {
-    let prev = j.written.insert(page, now);
-    if !fine_pages() {
-        return;
-    }
-    let prev = prev.unwrap_or(0);
-    let e = j.pieces.entry(page).or_insert(Pieces { last: prev, older: prev, mask: u16::MAX });
-    if e.last == now {
-        e.mask |= mask;
-    } else {
-        // what was written before stays bounded by the old asking
-        e.older = e.last;
-        e.last = now;
-        e.mask = mask;
-    }
+    j.notes.note(page, now, mask);
 }
 
 // notes the kernel's answer (4 KiB page addresses, in order) at `now`, a page at a time
 fn note_found(j: &mut Journal, count: usize, now: u64) {
+    let found = &j.found;
+    let notes = &mut j.notes;
     let mut k = 0;
     while k < count {
-        let page = j.found[k] / PAGE;
+        let page = found[k] / PAGE;
         let mut mask = 0u16;
-        while k < count && j.found[k] / PAGE == page {
-            mask |= 1 << ((j.found[k] % PAGE) / KERNEL_PAGE);
+        while k < count && found[k] / PAGE == page {
+            mask |= 1 << ((found[k] % PAGE) / KERNEL_PAGE);
             k += 1;
         }
-        note(j, page, now, mask);
+        notes.note(page, now, mask);
     }
 }
 
@@ -190,8 +549,7 @@ pub(crate) fn pieces(start: usize, end: usize) -> Vec<(usize, Pieces)> {
         return Vec::new();
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    j.pieces.range(first..last).map(|(&p, &v)| (p, v)).collect()
+    journal().notes.pieces(first, last)
 }
 
 // the pieces of a page a copy stamped `since` lacks, given the page's last write and its noted pieces
@@ -202,19 +560,60 @@ pub(crate) fn pieces_needed(since: u64, write: u64, noted: Option<Pieces>) -> u1
     }
 }
 
-static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
-    asked: 0,
-    written: BTreeMap::new(),
+/// Read by many threads at once (a submission's refreshes run on several),
+/// written only to note an answer or to move the standing asking: the
+/// notes' parts are the locks that make the answers meet
+/// ([`Notes::hold`]).
+static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
+    notes: Notes::new(),
     found: Vec::new(),
     stats: AskStats { calls: [0; 7], pages: [0; 7] },
     ahead: Vec::new(),
     ordered: false,
     ahead_asked: 0,
     kept: false,
-    pieces: BTreeMap::new(),
     refused: BTreeSet::new(),
     refused_age: 0,
 });
+
+/// The journal, held shared: what its notes say and what the standing
+/// asking is.
+fn journal() -> RwLockReadGuard<'static, Journal> {
+    let port = port_journal();
+    match JOURNAL.try_read() {
+        Ok(j) => j,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
+            if port {
+                port7_waited(P7_READ_WAITS, began);
+            }
+            j
+        }
+    }
+}
+
+/// The journal, held alone: changes the standing asking, or notes an answer
+/// with no part's lock (no shared holder can be looking then).
+fn journal_mut() -> RwLockWriteGuard<'static, Journal> {
+    let port = port_journal();
+    if port {
+        port7_count(P7_ALONE, 1);
+    }
+    match JOURNAL.try_write() {
+        Ok(j) => j,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+            if port {
+                port7_waited(P7_ALONE_WAITS, began);
+            }
+            j
+        }
+    }
+}
 
 /// Count actual kernel crossings, including failures. The older timing also
 /// includes answers from view guards, which never enter GetWriteWatch.
@@ -288,7 +687,10 @@ pub(crate) fn asks_per_frame(frames: f64) -> String {
     if !count_asks() {
         return String::new();
     }
-    let stats = std::mem::take(&mut JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).stats);
+    let stats = {
+        let mut j = journal_mut();
+        std::mem::take(&mut j.stats)
+    };
     let pages = stats.pages.iter().sum::<u64>() as f64 / frames;
     let calls = stats.calls.iter().sum::<u64>() as f64 / frames;
     let [once, ahead, run, other, texture, merge, buffer] = stats.calls.map(|n| n as f64 / frames);
@@ -330,7 +732,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)]) {
     if pieces.len() < 2 {
         return;
     }
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal_mut();
     if !j.kept {
         ask_nearby(&mut j, &pieces);
     }
@@ -360,8 +762,7 @@ fn ask_nearby(j: &mut Journal, pieces: &[(usize, usize)]) {
     #[cfg(feature = "diagnostics")]
     AHEAD_VIEWS.fetch_add((all - pieces.len()) as u64, std::sync::atomic::Ordering::Relaxed);
     let pieces = &pieces[..];
-    j.asked += 1;
-    j.ahead_asked = j.asked;
+    j.ahead_asked = next_asking();
     j.ahead.clear();
     j.ordered = false;
     let mut i = 0;
@@ -414,7 +815,14 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Renderer port #7: nothing to change is seen shared.
+    if port_journal() {
+        let j = journal();
+        if j.kept || j.ahead.is_empty() {
+            return;
+        }
+    }
+    let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
     }
@@ -462,12 +870,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _held = Held::hold_if_split(|| ranges.iter().map(|&(a, b)| (a / PAGE, b.div_ceil(PAGE))).collect());
     if by_reservation() {
         let pieces = sorted_pages(ranges);
-        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut j = journal_mut();
         ask_reservations(&mut j, &pieces);
         return;
     }
     ask_ahead_held(ranges);
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal_mut();
     ask_remaining(&mut j, ranges);
 }
 
@@ -475,8 +883,7 @@ fn ask_remaining(j: &mut Journal, ranges: &[(usize, usize)]) {
     j.ordered = false;
     if j.ahead.is_empty() {
         // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
+        j.ahead_asked = next_asking();
     }
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -545,8 +952,7 @@ fn can_join(first: usize, last: usize, (start, end): (usize, usize)) -> bool {
 /// pieces. An unrelated refresh in the gap still asks for later writes.
 /// Every submission starts a fresh asking, including after a flight settles.
 fn ask_reservations(j: &mut Journal, mut pieces: &[(usize, usize)]) {
-    j.asked += 1;
-    j.ahead_asked = j.asked;
+    j.ahead_asked = next_asking();
     j.ahead.clear();
     j.ordered = true;
     // Even an all-view submission has finished its ahead pass. The guards
@@ -603,7 +1009,11 @@ fn keep_requested(ahead: &mut Vec<(usize, usize)>, pieces: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Renderer port #7: none standing is seen shared.
+    if port_journal() && !journal().kept {
+        return;
+    }
+    let mut j = journal_mut();
     if j.kept {
         j.kept = false;
         j.ahead.clear();
@@ -614,16 +1024,20 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Renderer port #7: with no asking standing there is nothing to note,
+    // which is seen shared. (Standing, its number moves: alone, as before.)
+    if port_journal() && (len == 0 || !journal().kept) {
+        return;
+    }
+    let mut j = journal_mut();
     if !j.kept || j.ahead.is_empty() || len == 0 {
         return;
     }
-    j.asked += 1;
-    let now = j.asked;
-    // The asking that stands moves with it: `asked` and `writes` give it as
-    // "now", and a page noted written after "now" stays stale for every
-    // copy that takes it (copied at `now`, written at `now + 1`): copied
-    // again at every refresh, and a reason to settle flights
+    let now = next_asking();
+    // The asking that stands moves with it: `writes` gives it as "now", and
+    // a page noted written after "now" stays stale for every copy that
+    // takes it (copied at `now`, written at `now + 1`): copied again at
+    // every refresh, and a reason to settle flights
     // (fxceless/victory-fork#410).
     j.ahead_asked = now;
     let end = at.saturating_add(len);
@@ -641,20 +1055,18 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// last found `page` written (0: never) and the new one, for the copy
 /// that wrote to note itself current.
 pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    let j = &mut *j;
-    j.asked += 1;
-    let now = j.asked;
+    let mut j = journal_mut();
+    let now = next_asking();
     // As in [`wrote`]: an asking that stands for a submission, or for a
     // flush, moves with it, or a copy taking the page at the standing
     // asking would find it written "later" at every refresh.
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = j.written.insert(page, now).unwrap_or(0);
+    let before = j.notes.set(page, now);
     for &other in others {
         if other != page {
-            j.written.insert(other, now);
+            j.notes.set(other, now);
         }
     }
     (before, now)
@@ -739,8 +1151,7 @@ fn kernel_into(found: &mut Vec<usize>, first: usize, last: usize) -> Option<usiz
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    cached(&j, first, last)
+    cached(&journal(), first, last)
 }
 
 fn cached(j: &Journal, first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
@@ -750,7 +1161,9 @@ fn cached(j: &Journal, first: usize, last: usize) -> Option<(u64, Vec<(usize, u6
     } else {
         j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
     };
-    covered.then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    // (The standing number changes only with the journal held alone, so its
+    // notes are all in: a part at a time will do.)
+    covered.then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
 /// Whether [`writes`] holds the journal only to look up and to note, and not
@@ -768,10 +1181,11 @@ fn cached(j: &Journal, first: usize, last: usize) -> Option<(u64, Vec<(usize, u6
 /// the submission's pre-askings `ask_ahead`, `ask_once`) holds its pages in
 /// [`Held`] from before it looks at the journal until its answer is noted,
 /// and askings of overlapping pages take turns. Askings of other pages go
-/// on beside it. Numbers are still taken under the journal's lock, when
-/// the answer is noted, so they grow in the order answers are noted, and a
-/// page's note never goes back to an older one. The lock order is [`Held`],
-/// then the journal or the guards, never one of those while waiting for
+/// on beside it. Numbers are taken holding the notes' parts the asking
+/// notes or answers for (renderer port #7, [`ASKED`]), so they grow in the
+/// order answers are noted per part, and a page's note never goes back to
+/// an older one. The lock order is [`Held`], then the journal (shared) and
+/// the notes' parts (ascending), never one of those while waiting for
 /// [`Held`]; the journal is never held while the guards are asked here.
 fn journal_split() -> bool {
     #[cfg(test)]
@@ -785,10 +1199,31 @@ fn journal_split() -> bool {
     }
 }
 
+/// Renderer port #7's switch (`VICTORY_PORT_JOURNAL=1`; off by default),
+/// from Belobug/VIctory-Belobug-AMD 673be0e: with it the answers of
+/// [`writes_split`] are noted holding the journal shared and the notes'
+/// parts for writing, and the notes of other pages are read beside them;
+/// without it they are noted with the journal held alone, as before. The
+/// parts exist either way, and a fresh number is taken holding the parts
+/// it answers for, so a run that mixes both is safe.
+fn port_journal() -> bool {
+    #[cfg(test)]
+    {
+        PORT_JOURNAL_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_JOURNAL").is_some_and(|v| v == "1"))
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`journal_split`], for what this thread asks.
     static SPLIT_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`port_journal`], for what this thread asks.
+    static PORT_JOURNAL_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A pause in [`writes_split`] between the kernel's answer and its note
     /// (the window [`Held`] closes), to make a test's askings meet there.
     static PAUSE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -842,7 +1277,6 @@ thread_local! {
 /// only to look up and to note.
 fn writes_split(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let journal = || JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(answer) = cached(&journal(), first, last) {
         return Some(answer);
     }
@@ -881,7 +1315,8 @@ fn writes_split(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(us
         let guarded = if failed {
             if !guarded {
                 if let Some(pages) = asked {
-                    count_ask(&mut journal(), pages);
+                    let mut j = journal_mut();
+                    count_ask(&mut j, pages);
                 }
                 return None;
             }
@@ -901,19 +1336,37 @@ fn writes_split(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(us
             add(C::WatchUs, started.elapsed().as_micros() as u64);
             slow(started.elapsed().as_micros() as u64);
         }
-        let mut j = journal();
-        let j = &mut *j;
         if let Some(pages) = asked {
-            count_ask(j, pages);
+            let mut j = journal_mut();
+            count_ask(&mut j, pages);
         }
-        j.asked += 1;
-        let now = j.asked;
-        note_pages(j, &found[..answer.unwrap_or(0)], now);
-        // guarded blocks are known by the 64 KiB only
-        for page in guarded {
-            note(j, page, now, u16::MAX);
+        let count = answer.unwrap_or(0);
+        if port_journal() {
+            // Renderer port #7: the journal shared, the range's and the
+            // guards' parts held for writing. The range is held too: no
+            // other asking notes any of it meanwhile.
+            let j = journal();
+            let mut held = j
+                .notes
+                .hold(shards_of(first, last) | shards_of_pages(guarded.iter().copied()), true);
+            let now = next_asking();
+            note_pages_held(&mut held, &found[..count], now);
+            // guarded blocks are known by the 64 KiB only
+            for page in guarded {
+                held.note(page, now, u16::MAX);
+            }
+            port7_count(P7_SHARED_NOTES, 1);
+            Some((now, held.range(first, last)))
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            note_pages(&mut j, &found[..count], now);
+            // guarded blocks are known by the 64 KiB only
+            for page in guarded {
+                note(&mut j, page, now, u16::MAX);
+            }
+            Some((now, j.notes.range(first, last)))
         }
-        Some((now, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
     })
 }
 
@@ -929,6 +1382,7 @@ fn count_ask(j: &mut Journal, pages: usize) {
 /// Notes the kernel's answer `found` (4 KiB page addresses, in order) at
 /// `now`, a page at a time (as [`note_found`]).
 fn note_pages(j: &mut Journal, found: &[usize], now: u64) {
+    let notes = &mut j.notes;
     let mut k = 0;
     while k < found.len() {
         let page = found[k] / PAGE;
@@ -937,7 +1391,21 @@ fn note_pages(j: &mut Journal, found: &[usize], now: u64) {
             mask |= 1 << ((found[k] % PAGE) / KERNEL_PAGE);
             k += 1;
         }
-        note(j, page, now, mask);
+        notes.note(page, now, mask);
+    }
+}
+
+/// [`note_pages`] into the parts held for writing (renderer port #7).
+fn note_pages_held(held: &mut HeldParts, found: &[usize], now: u64) {
+    let mut k = 0;
+    while k < found.len() {
+        let page = found[k] / PAGE;
+        let mut mask = 0u16;
+        while k < found.len() && found[k] / PAGE == page {
+            mask |= 1 << ((found[k] % PAGE) / KERNEL_PAGE);
+            k += 1;
+        }
+        held.note(page, now, mask);
     }
 }
 
@@ -951,10 +1419,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return writes_split(start, end, guarded);
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    let j = &mut *j;
+    let mut j = journal_mut();
     // Asked ahead with the submission's other ranges: the journal has it.
-    if let Some(answer) = cached(j, first, last) {
+    if let Some(answer) = cached(&j, first, last) {
         return Some(answer);
     }
     #[cfg(feature = "diagnostics")]
@@ -968,7 +1435,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // before its guarded one; an unguarded asking that fails says `None`,
     // which is what it says here without the kernel call.
     let known_view = (guarded || views_skip()) && known_view(first * PAGE);
-    let answer = if known_view { None } else { kernel_pages(j, first, last, asker()) };
+    let answer = if known_view { None } else { kernel_pages(&mut j, first, last, asker()) };
     let failed = answer.is_none();
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
@@ -1003,20 +1470,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
     }
-    j.asked += 1;
-    let now = j.asked;
-    note_found(j, answer.unwrap_or(0), now);
+    let now = next_asking();
+    note_found(&mut j, answer.unwrap_or(0), now);
     // guarded blocks are known by the 64 KiB only
     for page in guarded {
-        note(j, page, now, u16::MAX);
+        note(&mut j, page, now, u16::MAX);
     }
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    Some((now, j.notes.range(first, last)))
 }
 
 /// Diagnostics: one in 2,048 of the askings the kernel's write watch
@@ -1312,6 +1772,25 @@ fn guard_bits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BITS").is_some_and(|v| v == "1"))
 }
 
+/// Whether [`CLEAN_BITS`] are kept (and read): with [`guard_bits`], or with
+/// the bindless fast path (`VICTORY_BINDLESS_FAST=1`, [`crate::texture`]),
+/// which reads them to skip textures nothing wrote (Marvisak/VIctory
+/// #3484's cached dirty bit, here the guards' own clean bits).
+fn clean_bits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if BITS_IN_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    *ON.get_or_init(|| guard_bits() || crate::texture::bindless_fast())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`clean_bits`] for this thread's test, whose bits stand alone.
+    static BITS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// One bit per block of the process's address space, in 4 GiB pieces made
 /// when first set and never freed.
 struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
@@ -1396,6 +1875,37 @@ pub(crate) fn bits_line(frames: f64) {
     }
     let answered = BITS_ANSWERED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     tracing::info!("guarded askings answered all clean by their bits, per frame (VICTORY_GUARD_BITS=1): {answered:.0}");
+}
+
+/// Whether every 64 KiB block of `[at, at + len)` is guarded and clean
+/// ([`clean_bits`]): nothing wrote any of them since the guards last took
+/// them. A block is set only once it is read-only by our hand and noted
+/// clean, and cleared before it is made writable, forgotten or remapped,
+/// so a set bit is what `guard`'s all-clean answer is: the invariant
+/// `crate::texture`'s fast path relies on.
+pub(crate) fn clean_blocks(at: usize, len: usize) -> bool {
+    len != 0 && clean_bits() && CLEAN_BITS.all(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK))
+}
+
+/// Whether any page of `[start, end)` was reported written at an asking
+/// after `since` (an asking number, as [`writes`] returns). This is the
+/// journal's word for a write another asking found and noted: the clean
+/// bits alone would not show it to a copy whose own last asking is older.
+pub(crate) fn written_since(start: usize, end: usize, since: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // Renderer port #7: the notes live in parts (each under its own lock);
+    // `Notes::range` reads them a part at a time.
+    let j = journal();
+    j.notes.range(first, last).iter().any(|&(_, written)| written > since)
+}
+
+/// Whether a texture's staging buffer still holds what its title memory
+/// holds: every block of it is guarded and clean, and no asking after
+/// `asked` (the staging's last one, which took every write it found) has
+/// reported a write in the range. A write racing this check is found at
+/// the next refresh, as one racing an asking.
+pub(crate) fn texture_unchanged(at: usize, len: usize, asked: u64) -> bool {
+    asked != 0 && clean_blocks(at, len) && !written_since(at, at.saturating_add(len), asked)
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -1484,7 +1994,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
-                if guard_bits() {
+                if clean_bits() {
                     CLEAN_BITS.set(block, block + 1);
                 }
             } else if g.rests(block, rest) {
@@ -1645,7 +2155,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
-        if guard_bits() {
+        if clean_bits() {
             CLEAN_BITS.set(from, to);
         }
         if seen_views() || view_known() {
@@ -2253,10 +2763,10 @@ pub(crate) mod tests {
     #[test]
     fn lean_pre_askings_leave_out_turned_down_ranges() {
         let (down, kept) = (0x7ff0_0000_0000usize, 0x7ff1_0000_0000usize);
-        JOURNAL.lock().unwrap().refused.insert(down / PAGE);
+        journal_mut().refused.insert(down / PAGE);
         let out = lean_ranges(&[(down, down + PAGE), (kept, kept + PAGE), (kept, kept)]);
         assert_eq!(out, [(kept, kept + PAGE)]);
-        JOURNAL.lock().unwrap().refused.remove(&(down / PAGE));
+        journal_mut().refused.remove(&(down / PAGE));
     }
 
     #[test]
@@ -2304,6 +2814,15 @@ pub(crate) mod tests {
         assert!(ASKING.0.lock().unwrap().iter().all(|h| h.1 <= base || h.0 >= base + 40), "nothing left held");
     }
 
+    /// A cheap deterministic random number below `n`, for the concurrency
+    /// tests.
+    fn rng(seed: &mut u64, n: usize) -> usize {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize % n.max(1)
+    }
+
     /// VICTORY_JOURNAL_SPLIT: threads that ask about overlapping pages while
     /// the title writes them, each keeping a copy by the journal's answers
     /// as the host copies do (a page taken again when its write is newer
@@ -2315,13 +2834,39 @@ pub(crate) mod tests {
     /// askings come back numbered in order.
     #[test]
     fn split_askings_lose_no_write() {
+        split_askings_lose_no_write_with(0);
+    }
+
+    /// Renderer port #7: the same refresh-by-refresh check with the answers
+    /// noted holding the journal shared and the notes' parts for writing
+    /// (the switch on in all threads).
+    #[test]
+    fn port_journal_split_askings_lose_no_write() {
+        split_askings_lose_no_write_with(1);
+    }
+
+    /// Renderer port #7: the same with the switch on in every other thread,
+    /// as in an A/B run (`VICTORY_AB`).
+    #[test]
+    fn port_journal_mixed_split_askings_lose_no_write() {
+        split_askings_lose_no_write_with(2);
+    }
+
+    /// `port`: 0, [`port_journal`] off in every thread; 1, on in all; 2, in
+    /// every other.
+    fn split_askings_lose_no_write_with(port: u8) {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         const N: usize = 16;
         const WORDS: usize = N * PAGE / 8;
+        let shared_before = PORT7[P7_SHARED_NOTES].load(Relaxed);
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), N * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // Set once the writer is joined: the askers' last refresh, after it,
+        // is the one compared with memory. (Before it, the writer's last
+        // store could land after the refresh and look like a loss.)
+        let done = std::sync::Arc::new(AtomicBool::new(false));
         let writer = {
             let stop = stop.clone();
             std::thread::spawn(move || {
@@ -2340,8 +2885,10 @@ pub(crate) mod tests {
         let askers: Vec<_> = (0..4)
             .map(|t| {
                 let stop = stop.clone();
+                let done = done.clone();
                 std::thread::spawn(move || {
                     SPLIT_IN_TEST.set(true);
+                    PORT_JOURNAL_IN_TEST.set(port == 1 || (port == 2 && t % 2 == 0));
                     PAUSE_IN_TEST.set(t % 2 == 0);
                     let base = p / PAGE;
                     let mut copy = vec![0u64; WORDS];
@@ -2377,6 +2924,9 @@ pub(crate) mod tests {
                         refresh(a, b, &mut copy, &mut last_now);
                     }
                     // The title is done: one last refresh of everything.
+                    while !done.load(Relaxed) {
+                        std::thread::yield_now();
+                    }
                     refresh(0, N, &mut copy, &mut last_now);
                     copy
                 })
@@ -2385,6 +2935,7 @@ pub(crate) mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         stop.store(true, Relaxed);
         writer.join().unwrap();
+        done.store(true, Relaxed);
         let copies: Vec<Vec<u64>> = askers.into_iter().map(|h| h.join().unwrap()).collect();
         // SAFETY: our allocation; nothing writes it any more.
         let memory: Vec<u64> = (0..WORDS).map(|w| unsafe { (p as *const u64).add(w).read_volatile() }).collect();
@@ -2392,8 +2943,270 @@ pub(crate) mod tests {
             let lost = copy.iter().zip(&memory).filter(|(c, m)| c != m).count();
             assert_eq!(lost, 0, "asker {t}: {lost} words its copy lost");
         }
+        if port != 0 {
+            assert!(
+                PORT7[P7_SHARED_NOTES].load(Relaxed) > shared_before,
+                "the answers were noted shared (the switch was on)"
+            );
+        }
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Renderer port #7: the parts of a range, its pieces, and what is read
+    /// of it a part at a time or holding its parts, over ranges across the
+    /// parts' bounds.
+    #[test]
+    fn port7_parts_pieces_and_ranges_agree() {
+        const P: usize = 1 << SHARD_SHIFT;
+        assert_eq!(shards_of(0, 0), 0);
+        assert_eq!(shards_of(0, 1), 1);
+        assert_eq!(shards_of(P - 1, P + 1), 0b11);
+        assert_eq!(shards_of(63 * P, 65 * P), 1 << 63 | 1);
+        assert_eq!(shards_of(5, 5 + SHARDS * P), u64::MAX);
+        assert_eq!(
+            shard_pieces(P - 2, 2 * P + 3),
+            Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)])
+        );
+        assert_eq!(shard_pieces(0, 1 << 40), None);
+        let notes = Notes::new();
+        let mut want: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut seed = 7;
+        for n in 1..4000u64 {
+            let page = rng(&mut seed, 70 * P);
+            let mut held = notes.hold(shards_of_pages([page]), true);
+            held.note(page, n, u16::MAX);
+            want.insert(page, n);
+        }
+        for _ in 0..500 {
+            let first = rng(&mut seed, 70 * P);
+            let last = first + rng(&mut seed, 3 * P);
+            let expected: Vec<(usize, u64)> =
+                want.range(first..last).map(|(&p, &w)| (p, w)).collect();
+            assert_eq!(
+                notes.range(first, last),
+                expected,
+                "{first}..{last} a part at a time"
+            );
+            assert_eq!(
+                notes.hold(shards_of(first, last), false).range(first, last),
+                expected,
+                "{first}..{last} held"
+            );
+        }
+        // The whole space: each part once.
+        assert_eq!(
+            notes.range(0, usize::MAX / 2),
+            want.iter().map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            notes.hold(u64::MAX, false).range(0, usize::MAX / 2).len(),
+            want.len()
+        );
+    }
+
+    /// Renderer port #7: a page's note only goes up, and a lower asking
+    /// noted after a higher one leaves the higher number in place.
+    #[test]
+    fn port7_notes_only_go_up() {
+        let mut s = Shard::new();
+        assert_eq!(s.note(3, 9, u16::MAX), 0);
+        assert_eq!(s.note(3, 5, 0b11), 9);
+        assert_eq!(s.written[&3], 9);
+        assert_eq!(s.note(3, 12, 0b100), 9);
+        assert_eq!(s.written[&3], 12);
+        assert_eq!(s.note(3, 10, u16::MAX), 12);
+        assert_eq!(s.written[&3], 12);
+    }
+
+    /// Renderer port #7: a writer holding one part does not hold a reader of
+    /// another; a reader of the part it holds waits for it. (One lock for
+    /// all the notes would make the other part wait, and fail this.)
+    #[test]
+    fn port7_parts_do_not_wait_for_each_other() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        const P: usize = 1 << SHARD_SHIFT;
+        static NOTES: Notes = Notes::new();
+        let (held_page, other_page) = (0usize, P); // parts 0 and 1
+        let mut held = NOTES.hold(shards_of_pages([held_page]), true);
+        let now = next_asking();
+        held.note(held_page, now, u16::MAX);
+        let (tx, rx) = mpsc::channel();
+        let beside = {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = NOTES
+                    .hold(shards_of_pages([other_page]), false)
+                    .range(other_page, other_page + 1);
+                tx.send("beside").unwrap();
+            })
+        };
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok("beside"),
+            "another part goes on"
+        );
+        beside.join().unwrap();
+        let over = std::thread::spawn(move || {
+            let _ = NOTES
+                .hold(shards_of_pages([held_page]), false)
+                .range(held_page, held_page + 1);
+            tx.send("over").unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the held part waits"
+        );
+        held.note(held_page, next_asking(), u16::MAX);
+        drop(held);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok("over"),
+            "and goes once let go"
+        );
+        over.join().unwrap();
+    }
+
+    /// Renderer port #7 (Belobug/VIctory-Belobug-AMD 673be0e): the journal's
+    /// functions themselves, with the switch on in all threads and in every
+    /// other one (as in an A/B run). Writers and askers of one region; a
+    /// submission's one asking standing over another region, its thread
+    /// writing there (told with `wrote` or found by its asking), and other
+    /// threads asking about that region meanwhile. Whoever wrote a page
+    /// before asking is told of that write, at every refresh.
+    #[test]
+    fn no_write_is_lost_with_port_7() {
+        port7_askers_and_a_submission(1);
+        port7_askers_and_a_submission(2);
+    }
+
+    /// `port`: 1, renderer port #7 on in all threads; 2, in every other.
+    fn port7_askers_and_a_submission(port: u8) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const PAGES: usize = 32;
+        const HALF: usize = PAGES / 2;
+        const THREADS: usize = 4;
+        let shared_before = PORT7[P7_SHARED_NOTES].load(Relaxed);
+        // SAFETY: a reservation of our own, freed at the end.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(at != 0 && at.is_multiple_of(PAGE));
+        std::thread::scope(|s| {
+            // Writers and askers of the first half.
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    SPLIT_IN_TEST.set(true);
+                    PORT_JOURNAL_IN_TEST.set(port == 1 || t % 2 == 0);
+                    let mut last = [0u64; HALF];
+                    let mut seed = t as u64 * 7919 + 1;
+                    for _ in 0..800 {
+                        let page = rng(&mut seed, HALF);
+                        let from = page - rng(&mut seed, page.min(8) + 1);
+                        let to = page + 1 + rng(&mut seed, (HALF - page).min(8));
+                        // SAFETY: committed memory of ours.
+                        unsafe { ((at + page * PAGE + t * 8) as *mut u64).write_volatile(1) };
+                        let (now, written) =
+                            writes(at + from * PAGE, at + to * PAGE, false).expect("write-watched");
+                        let number = written
+                            .iter()
+                            .find(|w| w.0 == at / PAGE + page)
+                            .map_or(0, |w| w.1);
+                        assert!(
+                            number > last[page],
+                            "page {page}: {number} is not after {}",
+                            last[page]
+                        );
+                        for l in &mut last[from..to] {
+                            *l = now;
+                        }
+                        // Now and then a no-op of the standing asking's.
+                        if rng(&mut seed, 16) == 0 {
+                            wrote(at + page * PAGE, 8);
+                            ask_ahead_done();
+                        }
+                    }
+                });
+            }
+            // Askers of the second half that write nothing there: they take
+            // the kernel's answers from the submission's thread.
+            for t in 0..2 {
+                s.spawn(move || {
+                    SPLIT_IN_TEST.set(true);
+                    PORT_JOURNAL_IN_TEST.set(port == 1 || t == 0);
+                    let mut seed = t as u64 * 31 + 5;
+                    for _ in 0..1000 {
+                        let page = HALF + rng(&mut seed, HALF);
+                        let to = (page + 1 + rng(&mut seed, 4)).min(PAGES);
+                        let _ = writes(at + page * PAGE, at + to * PAGE, false);
+                    }
+                });
+            }
+            // The submission: writes pages of the second half, asks once over
+            // all of it, writes more and tells `wrote`, reads everything from
+            // the standing asking, ends it.
+            s.spawn(move || {
+                let mut last = [0u64; HALF];
+                let mut seed = 99;
+                for round in 0..200 {
+                    SPLIT_IN_TEST.set(true);
+                    PORT_JOURNAL_IN_TEST.set(port == 1 || round % 2 == 0);
+                    let before: Vec<usize> = (0..3).map(|_| rng(&mut seed, HALF)).collect();
+                    for &p in &before {
+                        // SAFETY: committed memory of ours.
+                        unsafe { ((at + (HALF + p) * PAGE) as *mut u64).write_volatile(round) };
+                    }
+                    let ranges: Vec<(usize, usize)> = (0..4)
+                        .map(|k| {
+                            (
+                                at + (HALF + k * 4) * PAGE,
+                                at + (HALF + k * 4 + 4) * PAGE,
+                            )
+                        })
+                        .collect();
+                    ask_once(&ranges);
+                    let told = rng(&mut seed, HALF);
+                    // SAFETY: committed memory of ours.
+                    unsafe {
+                        ((at + (HALF + told) * PAGE + 64) as *mut u64)
+                            .write_volatile(round)
+                    };
+                    wrote(at + (HALF + told) * PAGE + 64, 8);
+                    let mut read: Vec<usize> = before.iter().copied().chain([told]).collect();
+                    read.sort_unstable();
+                    read.dedup();
+                    for p in read {
+                        let (now, written) =
+                            writes(at + (HALF + p) * PAGE, at + (HALF + p + 1) * PAGE, false)
+                                .expect("write-watched");
+                        let number = written
+                            .iter()
+                            .find(|w| w.0 == at / PAGE + HALF + p)
+                            .map_or(0, |w| w.1);
+                        assert!(
+                            number > last[p],
+                            "round {round}, page {p}: {number} is not after {}",
+                            last[p]
+                        );
+                        last[p] = now;
+                    }
+                    ask_ahead_done();
+                    ask_once_end();
+                }
+            });
+        });
+        assert!(
+            PORT7[P7_SHARED_NOTES].load(Relaxed) > shared_before,
+            "the answers were noted shared (the switch was on)"
+        );
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
@@ -2443,6 +3256,85 @@ pub(crate) mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// VICTORY_BINDLESS_FAST: a texture's clean blocks stand for "nothing
+    /// wrote it since its last check", and a write within the window is
+    /// never skipped: the bits clear at once, and the asking that took it
+    /// leaves a journal number newer than the check's, so the fast path
+    /// holds until the texture is checked again.
+    #[test]
+    fn a_written_texture_is_not_skipped_as_clean() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        BITS_IN_TEST.set(true);
+        assert!(clean_bits(), "the test's clean bits are kept");
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize
+        };
+        assert_ne!(view, 0);
+        let (start, end) = (view, view + SIZE);
+        // The first asking takes both blocks (nothing was clean yet).
+        let (asked, written) = writes(start, end, true).expect("guarded");
+        assert_eq!(written.len(), 2);
+        assert!(clean_blocks(start, SIZE), "the asking left both blocks clean");
+        assert!(texture_unchanged(start, SIZE, asked), "unchanged after the take");
+        assert!(!texture_unchanged(start, SIZE, 0), "never taken: not skipped");
+        // A write within the window: the block faults, is opened and is no
+        // longer clean; the next asking reports it at a newer number.
+        // SAFETY: our mapped view.
+        unsafe { (start as *mut u8).write_volatile(0x5a) };
+        assert!(!clean_blocks(start, SIZE), "a written block is not clean");
+        assert!(!texture_unchanged(start, SIZE, asked), "a written texture is not skipped");
+        let (newer, written) = writes(start, end, true).expect("guarded");
+        assert!(newer > asked);
+        assert_eq!(written.iter().filter(|&&(_, w)| w == newer).count(), 1, "the written block");
+        assert!(clean_blocks(start, SIZE), "taken again: clean");
+        assert!(
+            !texture_unchanged(start, SIZE, asked),
+            "the write is newer than the texture's last check: not skipped until it is taken"
+        );
+        assert!(texture_unchanged(start, SIZE, newer), "taken at the newer asking");
+        // SAFETY: our view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: start as *mut _ });
+        }
+        // Forget the blocks (as the other guard tests do through
+        // `title_memory_remapped`, without its global remapping count) and
+        // the journal's word of our write: a later test given this address
+        // starts clean.
+        {
+            let mut g = guards();
+            let blocks = start / BLOCK..(start + SIZE) / BLOCK;
+            for block in blocks.clone() {
+                g.protected.remove(&block);
+                g.clean.remove(&block);
+                g.views.remove(&block);
+            }
+            CLEAN_BITS.clear(blocks.start, blocks.end);
+        }
+        // Forget the journal's notes of our pages (renderer port #7 keeps
+        // them in parts; the test clears the pages it used).
+        {
+            let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+            for page in start / PAGE..(start + SIZE) / PAGE {
+                let shard = j.notes.shard_mut(page);
+                shard.written.remove(&page);
+                shard.pieces.remove(&page);
+            }
+        }
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

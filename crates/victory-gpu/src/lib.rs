@@ -62,6 +62,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
 #[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
 mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
@@ -69,6 +71,8 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 mod queue2;
+#[cfg(windows)]
+mod upload;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

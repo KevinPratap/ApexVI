@@ -115,7 +115,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    set_view_heap_limit, view_heap_limit,
+    constants_raw, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -230,6 +230,53 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     )
 }
 
+/// What `VICTORY_WAVE_WIDE` asks for (the wave-wide form in [`emit`]):
+/// - unset or `0`: off, except for the programs `VICTORY_WAVE_WIDE_ONLY` names.
+/// - `1`: the wave-wide form for every program, in the approximate phase
+///   (before the local-waves forms).
+/// - `last`: the same form, but only after every other form has left the
+///   program refused, so a program another form takes keeps that form.
+/// - `multi`: as `last`, and a thread group of several whole console waves
+///   may take it: each console wave's two host waves meet on their own
+///   (`lower::with_pair_meetings`) instead of the whole group meeting, as
+///   the console lets each console wave take its branches its own way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaveWide {
+    Off,
+    First,
+    Last,
+    Multi,
+}
+
+/// `VICTORY_WAVE_WIDE`'s value; [`WaveWide::Off`] when unset or unreadable.
+/// Pure, for testing.
+fn parse_wave_wide(value: Option<&str>) -> WaveWide {
+    match value.map(str::trim) {
+        Some("1") => WaveWide::First,
+        Some("last") => WaveWide::Last,
+        Some("multi") => WaveWide::Multi,
+        _ => WaveWide::Off,
+    }
+}
+
+/// [`parse_wave_wide`] of the run's switch.
+fn wave_wide() -> WaveWide {
+    static MODE: std::sync::OnceLock<WaveWide> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_wave_wide(std::env::var("VICTORY_WAVE_WIDE").ok().as_deref()))
+}
+
+/// What the wave-wide form does for a program: `(attempt now, attempt last, groups allowed)`,
+/// from the switch and whether `VICTORY_WAVE_WIDE_ONLY` names the program. Pure, for testing.
+fn wave_wide_plan(mode: WaveWide, named: bool) -> (bool, bool, bool) {
+    let multi = mode == WaveWide::Multi;
+    let last = mode == WaveWide::Last || multi;
+    (
+        mode == WaveWide::First || multi || named,
+        last,
+        last || named,
+    )
+}
+
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
@@ -261,6 +308,11 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// Renderer port 5: root CBVs the shader reads as raw bytes
+    /// ([`constants_raw`]), each a root SRV (`t<index>` in
+    /// [`ROOT_CBV_SPACE`]) the host binds to the 64 KiB a constant buffer
+    /// may be read to.
+    pub root_cbv_srvs: Vec<u8>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -269,6 +321,25 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Table descriptors (root parameter, dword offset in the table) whose
+    /// buffer the shader reads or writes sixteen bits a channel
+    /// (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`), in
+    /// order. On the console each channel's 16 bits move as they are
+    /// through a 16-bit float view and through a 16-bit integer one alike
+    /// (the title keeps half floats, and indices beside them, in
+    /// `R16G16B16A16_UINT` and `R16_UINT` buffers). The DXIL moves them as
+    /// unsigned integers, which an unsigned 16-bit view carries unchanged;
+    /// the host shows the shader a 16-bit float or signed buffer view at
+    /// these places as the unsigned format of the same layout.
+    /// shortcut: a view in a normalised 16-bit format, whose values the
+    /// console would convert to halves, is read as its integers; a
+    /// descriptor picked at run time keeps the float path (its slot, and so
+    /// its format, is known only then).
+    /// `VICTORY_FACE_HALVES=1` (off by default) fills this; with the switch
+    /// off it is empty and every access keeps the float path. Port of
+    /// fxceless/victory-fork pull request 927 (tippythetaidum), carried in
+    /// trustno1-coder/VIctory-NVIDIA commit 77e13a97.
+    pub half_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -441,12 +512,18 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
+        // Off unless asked for (`VICTORY_WAVE_WIDE=1`/`multi`), for a console wave run as two
+        // host waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1") || WIDE_HERE.get();
+        // (`=last`: only the programs every other form below leaves at 64 lanes, which a
+        // 32-lane host refuses outright, so the programs the approximate forms already take
+        // keep their barrier-free form. A group of several whole console waves may take the
+        // form too, each console wave's host waves meeting on their own
+        // (`lower::with_pair_meetings`): the console lets the waves of a group take their
+        // branches their own way.)
+        let (wide_on, wide_last, groups) = wave_wide_plan(wave_wide(), WIDE_HERE.get());
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -476,7 +553,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
+                        let again = widen(c, native, base, why, groups);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -528,6 +605,25 @@ pub fn emit(
                 }
             }
         }
+        if wide_last {
+            // Last of all (`VICTORY_WAVE_WIDE=last`/`multi`): the same form, for the programs
+            // every other form above leaves at 64 lanes (refused on a 32-lane host).
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, groups);
+                report("wave-wide branches (last)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -538,7 +634,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -567,14 +663,17 @@ pub fn emit(
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// it translates or a branch cannot be widened. Where a thread group is several console
+/// waves (`groups`, whole waves only), those decide differently and a group barrier inside
+/// such a branch would wait for threads that never come: the host waves of each console wave
+/// meet on their own there ([`lower::with_pair_meetings`]). From VIctory-NVIDIA
+/// (trustno1-coder/VIctory-NVIDIA) 4f4970974f.
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
+    groups: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -584,6 +683,7 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -592,13 +692,21 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    // (several console waves to a group, each two host waves)
+    let pairs = native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = if pairs {
+            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+        } else {
+            emit_program(c, native, p, &st, &io, &res)
+        };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -611,7 +719,8 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around(&st, &needs)
+        let around = || lower::branches_around(&st, &needs);
+        let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -722,9 +831,11 @@ fn emit_program(
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        root_cbv_srvs: l.root_cbv_srvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
     };
     Ok((shader, wave_size))
 }
@@ -841,6 +952,31 @@ mod tests {
     }
 
     #[test]
+    fn the_wave_wide_plan_follows_the_switch_and_the_named_programs() {
+        use super::WaveWide::*;
+        // (attempt now, attempt last, groups of several console waves allowed)
+        assert_eq!(super::wave_wide_plan(Off, false), (false, false, false));
+        assert_eq!(super::wave_wide_plan(Off, true), (true, false, true));
+        assert_eq!(super::wave_wide_plan(First, false), (true, false, false));
+        assert_eq!(super::wave_wide_plan(Last, false), (false, true, true));
+        assert_eq!(super::wave_wide_plan(Multi, false), (true, true, true));
+        assert_eq!(super::wave_wide_plan(First, true), (true, false, true));
+    }
+
+    #[test]
+    fn the_wave_wide_switch_parses_its_values() {
+        use super::WaveWide;
+        assert_eq!(super::parse_wave_wide(None), WaveWide::Off);
+        assert_eq!(super::parse_wave_wide(Some("1")), WaveWide::First);
+        assert_eq!(super::parse_wave_wide(Some(" 1 ")), WaveWide::First);
+        assert_eq!(super::parse_wave_wide(Some("last")), WaveWide::Last);
+        assert_eq!(super::parse_wave_wide(Some(" multi ")), WaveWide::Multi);
+        for off in ["", "0", "2", "LAST", "on"] {
+            assert_eq!(super::parse_wave_wide(Some(off)), WaveWide::Off, "{off:?}");
+        }
+    }
+
+    #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
         assert_eq!(parse_loop_limit(Some("4096")), 4096);
@@ -849,6 +985,25 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    /// Renderer port 5: the switch changes the translation, so the shader
+    /// cache's key must hold its value (the build script lists every switch
+    /// the translator reads; `victory-gpu`'s `shader_cache` keys on the
+    /// fingerprint that folds it in).
+    #[test]
+    fn the_raw_constant_buffer_switch_is_in_the_translation_fingerprint() {
+        let names: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        assert!(names.contains(&"VICTORY_PORT_CBV"), "{names:?}");
+    }
+
+    /// `VICTORY_FACE_HALVES=1` changes the translation (`half_views`, the
+    /// integer loads and stores), so the shader cache's key must hold its
+    /// value too (the build script lists every switch the translator reads).
+    #[test]
+    fn the_face_halves_switch_is_in_the_translation_fingerprint() {
+        let names: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        assert!(names.contains(&"VICTORY_FACE_HALVES"), "{names:?}");
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -1099,9 +1254,11 @@ mod tests {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            root_cbv_srvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1111,9 +1268,11 @@ mod tests {
                 samplers: Vec::new(),
                 static_samplers: Vec::new(),
                 root_cbvs: Vec::new(),
+                root_cbv_srvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1400,9 +1559,11 @@ mod tests {
                 samplers: Vec::new(),
                 static_samplers: Vec::new(),
                 root_cbvs: l.root_cbvs,
+                root_cbv_srvs: l.root_cbv_srvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -1808,5 +1969,173 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// read as raw bytes through its slot, at a constant and at a computed
+    /// offset, and gives the dwords the constant buffer read gives. Left a
+    /// constant buffer view at that slot (what the host made before the
+    /// port), the same translation does not read the constant buffer: the
+    /// host's side of the switch is needed as much as the shader's.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_read_as_raw_bytes_at_their_slot() {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xF428_0404,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0xF420_0504,
+            0x0000_0000, // s_buffer_load_dword s20, s[8:11], s0
+        ];
+        for (out, s) in (16..21u32).enumerate() {
+            // v_mov_b32 v1, s<s>; buffer_store_dword v1, s[12:15], offset 4 * out
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lowered = |raw: bool| {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            l
+        };
+        let (before, after) = (lowered(false), lowered(true));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let data: Vec<u32> = (0..16u32)
+            .map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000)
+            .collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let s0 = 8u32;
+        let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |l: super::lower::Lowered, views: Vec<super::host::View>| -> Result<Vec<u32>, String> {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let host = super::host::Host::new(true)?;
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_cbv_srvs: l.root_cbv_srvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+                half_views: l.half_views,
+            };
+            let (root, pso) = host.compute_pipeline(&cs)?;
+            let out = host.dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )?;
+            Ok(out[0][..5].to_vec())
+        };
+        let off = match run(
+            before,
+            vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)],
+        ) {
+            Ok(got) => got,
+            Err(e) if e.contains("WARP") || e.contains("device") => {
+                eprintln!("no software adapter; the dispatch is skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("the constant buffer read failed: {e}"),
+        };
+        assert_eq!(off, want, "the constant buffer view reads the constant buffer");
+        let on = run(
+            after,
+            vec![
+                super::host::View::Buffer {
+                    data: &data,
+                    stride: super::host::Stride::Raw,
+                },
+                super::host::View::RawUav(8),
+            ],
+        )
+        .expect("the raw read runs");
+        assert_eq!(on, want, "the raw view gives the same dwords");
+        // Negative gate: the switch's translation with the host still making
+        // a constant buffer view at the slot (as before the port) does not
+        // read the constant buffer. Without the host's raw view the port
+        // would be wrong, so the test fails if that side is dropped.
+        let stale = run(
+            lowered(true),
+            vec![super::host::View::Cbv(&other), super::host::View::RawUav(8)],
+        );
+        assert!(
+            stale.as_ref().is_err() || stale.as_ref().is_ok_and(|got| got != &want),
+            "a constant buffer view at a raw-read slot gave the constant buffer's dwords: {stale:?}"
+        );
     }
 }
