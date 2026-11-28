@@ -9,6 +9,9 @@ work of several forks together and measures every change on one modest machine.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher. As in other forks, the title is not named here.
 
+It implements the Xbox Series X|S GDK runtime the title links against
+(kernelx, xgameruntime, d3d12_xs) on Windows and Direct3D 12.
+
 ## Where it stands (2026-11-27)
 
 Tested on one machine: Windows 11, NVIDIA RTX 4050 Laptop (**6 GB VRAM**, 32-lane waves),
