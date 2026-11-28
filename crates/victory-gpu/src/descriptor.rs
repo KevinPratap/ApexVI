@@ -1034,6 +1034,74 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Whether placed views keep only the words their description uses
+/// (`VICTORY_PLACED_PADDING=1`; off by default): the resource
+/// description's padding (words 1 and 13) and the view description's
+/// words its dimension does not use are zero. The title leaves them
+/// unwritten, so the same view came in as a new shape each time, and its
+/// host slot was made again instead of kept. Port of
+/// trustno1-coder/VIctory-NVIDIA PR #58 (4eead678b, 144aca0fa; from
+/// JMAN730/project-flamingo b1e0cd1d by way of Vice-Tay f07e54a and
+/// ce91490), measured there: confetti on the opening cutscene's faces in
+/// 3 of 5 captured frames before, 0 of 8 after.
+fn placed_padding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_PADDING").is_some_and(|v| v == "1"))
+}
+
+/// Only the fields of a placed resource description ([`placed_padding`]):
+/// the dimension (word 0) and alignment through flags (words 2..13).
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if !placed_padding() {
+        return words(desc);
+    }
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a 56-byte ResourceDesc, possibly unaligned.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
+/// A placed view's description with the words its kind does not use set to
+/// zero ([`placed_padding`]). The first ten words are the PC's view
+/// description: for a shader resource view the format, the dimension, the
+/// component mapping, a word of padding (the union starts on 8 bytes) and
+/// the union's six words; for an unordered access view the format, the
+/// dimension and the union's eight words. Each dimension uses only the head
+/// of the union (D3D12_BUFFER_SRV, D3D12_TEX2D_SRV and the like). Words 10
+/// and on (the address and the console's own fields) are kept; an unknown
+/// dimension keeps every word.
+fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
+    let mut d = words(desc)?;
+    if !placed_padding() {
+        return Some(d);
+    }
+    let (start, used) = if unordered {
+        // D3D12_UAV_DIMENSION: unknown, buffer, 1D, 1D array, 2D, 2D array,
+        // 2D MS, 2D MS array, 3D.
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(d[1] as usize).copied())
+    } else {
+        // D3D12_SRV_DIMENSION: unknown, buffer, 1D, 1D array, 2D, 2D array,
+        // 2D MS, 2D MS array, 3D, cube, cube array, acceleration structure.
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(d[1] as usize).copied())
+    };
+    if let Some(used) = used.filter(|_| d[1] != 0) {
+        if !unordered {
+            d[3] = 0;
+        }
+        d[start + used..10].fill(0);
+    }
+    Some(d)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1043,7 +1111,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1054,7 +1122,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         record(handle, View::Placed(true, resource, desc));
     }
 }
