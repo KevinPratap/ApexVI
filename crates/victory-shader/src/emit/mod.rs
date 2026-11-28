@@ -146,6 +146,16 @@ pub fn builder_root_buffers() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ROOT_BUFFERS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_LOOP_LIMIT=<n>`: the iteration limit of the structure
+/// builder's loops (programs with a spilled user-data table) instead of a
+/// compute program's 4,096. Opt-in; part of the translation.
+pub fn builder_loop_limit() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_BVH_LOOP_LIMIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0)
+    })
+}
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 

@@ -10965,7 +10965,13 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        let builder = super::builder_loop_limit().filter(|_| crate::spill::is_spilled(self.x.native));
         let limit = match super::loop_limit() {
+            // The structure builder's loops (`VICTORY_BVH_LOOP_LIMIT`): its copy
+            // stage walks a structure's size from its header, and copies of
+            // what is not (yet) a structure claim up to 2^38 bytes and ran
+            // 4,096 rounds in every lane (188 ms a frame, run batch152).
+            LOOP_LIMIT if builder.is_some() => builder.unwrap_or(LOOP_LIMIT),
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
