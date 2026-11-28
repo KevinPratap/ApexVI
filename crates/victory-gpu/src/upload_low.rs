@@ -47,6 +47,12 @@ fn low() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW").is_some_and(|v| v == "1"))
 }
 
+/// Whether arenas are registered as title buffers (`VICTORY_UPLOAD_LOW_REGISTER=1`).
+fn register() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW_REGISTER").is_some_and(|v| v == "1"))
+}
+
 /// The first place of `n` free blocks side by side.
 fn gap(taken: &[bool], n: usize) -> Option<usize> {
     let mut free = 0;
@@ -105,7 +111,14 @@ impl Upload {
             None => {
                 let blocks = n.max(ARENA / BLOCK);
                 let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
+                // Belobug registers the arena as one title buffer; here that
+                // left characters' per-frame upload data stale (batch133:
+                // torsos missing), so by default the blocks stay plain memory
+                // and are refreshed as memory outside buffers, as the heap
+                // blocks were. `VICTORY_UPLOAD_LOW_REGISTER=1`: register.
+                if register() {
+                    crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
+                }
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
                 (arenas.len() - 1, 0)
