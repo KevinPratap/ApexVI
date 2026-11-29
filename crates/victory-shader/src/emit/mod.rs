@@ -113,10 +113,74 @@ pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, USER_DISPATCH_THREADS_X, USER_ROOT_ADDRESS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_READS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, set_view_heap_limit, view_heap_limit,
 };
+
+/// Whether buffer atomics of the ray-tracing structure builder stand between
+/// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
+/// translation. From Belobug/VIctory-Belobug-AMD (after beloooo's 72e748ea);
+/// only the builder's programs (spilled user data) are touched, and they
+/// run only with `VICTORY_BVH_BUILDER=1`.
+pub fn builder_fences() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether the structure builder's accesses through its root views stay near
+/// them, and a size in a structure's header that cannot be one counts as none
+/// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation. From Belobug,
+/// as [`builder_fences`].
+pub fn builder_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Whether buffer accesses through the structure builder's root views go to
+/// title memory by address, as its other accesses do
+/// (`VICTORY_BVH_ROOT_BUFFERS=1`; opt-in). Part of the translation. From
+/// Belobug, as [`builder_bounds`].
+pub fn builder_root_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ROOT_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a structure's size the builder reads with a vector load through a
+/// root view counts as none where the header is no structure's
+/// (`VICTORY_BVH_HEADER_CHECK=1`; opt-in, with `VICTORY_BVH_ROOT_BUFFERS`).
+/// Part of the translation.
+pub fn builder_header_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_HEADER_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SLOT_READS=1`: pixel shaders note the view-heap
+/// slots they pick views from (`shader.rs` `SLOT_READS`). Diagnostic,
+/// opt-in; part of the translation.
+pub fn slot_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_READS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BVH_FAULT_SITES=1`: the fault notes of accesses by address
+/// (`shader.rs` `SLOT_FAULTS`) carry the offset of the instruction that
+/// asked: pages in the first half of the list, offsets in the second.
+/// Diagnostic, opt-in; part of the translation.
+pub fn fault_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULT_SITES").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BVH_LOOP_LIMIT=<n>`: the iteration limit of the structure
+/// builder's loops (programs with a spilled user-data table) instead of a
+/// compute program's 4,096. Opt-in; part of the translation.
+pub fn builder_loop_limit() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_BVH_LOOP_LIMIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0)
+    })
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

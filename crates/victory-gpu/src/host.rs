@@ -2194,6 +2194,10 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Diagnostics (`VICTORY_BAKE_DUMP`, `list.rs` `bake_dump`): read-back
+    /// buffers written to files once the list has run: buffer, path, bytes.
+    #[cfg(feature = "diagnostics")]
+    dumps: Vec<(ID3D12Resource, String, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4225,6 +4229,18 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    for (buffer, path, bytes) in std::mem::take(&mut list.deferred().dumps) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of ours that the list wrote and has run.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>().cast_const(), bytes);
+                let _ = std::fs::write(&path, bytes);
+                buffer.Unmap(0, None);
+            }
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -5813,6 +5829,10 @@ impl Host {
             return;
         };
         let told = !sent.writes.is_empty();
+        // A submission that asks the structure builder for sizes is waited
+        // for: the title reads them back soon after (RT port 5, from Belobug
+        // host.rs; only with the builder asked for).
+        let sizes = crate::pipeline::builder_asked() && crate::memory_arenas::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -5834,6 +5854,8 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
+        } else if sizes {
+            self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
@@ -7246,6 +7268,12 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    /// Diagnostics: writes `bytes` of `buffer` to `path` once the list has run.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn defer_dump(&self, buffer: ID3D12Resource, path: String, bytes: usize) {
+        self.deferred().dumps.push((buffer, path, bytes));
+    }
+
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
@@ -7526,6 +7554,14 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Whether `key` was asked about ([`HostList::first_use`]) since the
+    /// reset (from Belobug/VIctory-Belobug-AMD host.rs; `crate::memory_arenas`
+    /// marks lists that ask the structure builder for sizes).
+    #[allow(dead_code)]
+    pub(crate) fn used(&self, key: usize) -> bool {
+        self.deferred().textures.contains(&key)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.

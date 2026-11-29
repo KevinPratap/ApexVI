@@ -164,6 +164,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// A compute program's thread group (RT port 5, from Belobug pipeline.rs:
+    /// `crate::memory_arenas` sizes what a builder dispatch may reach by it).
+    pub(crate) threads: Option<[u32; 3]>,
+    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    pub(crate) stores_by_address: bool,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -292,6 +297,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     code_index::add(container, &programs);
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let threads = programs.iter().find_map(|p| match &p.io {
+        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        _ => None,
+    });
+    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -302,7 +312,24 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated { host, used, stores, threads, stores_by_address })
+}
+
+/// Whether a console program can store to memory through raw addresses:
+/// a flat or global store or atomic, or code that does not decode. The
+/// programs that only walk ray-tracing structures do not, whatever they
+/// store through views. From Belobug/VIctory-Belobug-AMD pipeline.rs.
+#[cfg(windows)]
+fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        matches!(i.encoding, Encoding::Flat | Encoding::Global)
+            && i.name()
+                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -352,9 +379,26 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     let Ok(c) = Container::parse(&shader.container) else {
         return false;
     };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    let programs = c.part(FourCC::DXIL).and_then(|part| victory_shader::native_programs(part.data).ok());
+    let builder = programs.as_ref().is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled));
+    #[cfg(feature = "diagnostics")]
+    if builder && let Some(programs) = &programs {
+        let waves: Vec<bool> = programs.iter().map(|p| p.wave64).collect();
+        tracing::info!(hash = %shader.hash, wave64 = ?waves, "a builder stage's programs, by wave width");
+    }
+    builder
+}
+
+/// `VICTORY_BVH_BACK_SIZES=1`: of the structure builder's stages, only its
+/// programs of one thread (those that store a structure's size or a count
+/// the title reads back) store into title memory; the rest stay in the host's
+/// copies as under [`builder_quarantined`]. To tell whether the title's crash
+/// in live mode (a count where it keeps a pointer, run batch137) comes from
+/// the answers it reads back or from the stages' other stores.
+#[cfg(windows)]
+pub(crate) fn builder_back_sizes_only(this: This) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BACK_SIZES").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -458,6 +502,66 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// The first shader hash of the title's pipeline `this` (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn first_hash(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    pipeline(this).shaders.first().map(|s| s.hash.clone()).unwrap_or_default()
+}
+
+/// Logs, once per program, a pipeline that reads title memory by address and
+/// is not the builder's (the programs that walk the structures).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_walker(this: This) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if this.is_null() {
+        return;
+    }
+    let hashes: Vec<String> = pipeline(this).shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    let key = hashes.join(",");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&key) {
+        seen.push(key.clone());
+        tracing::info!(n = seen.len(), shaders = %key, "a program that walks the ray-tracing structures");
+    }
+}
+
+/// `VICTORY_BVH_TRACE=1`: by builder stage, how often it is dispatched, with
+/// what flags and group counts, and how often with no groups at all; the
+/// table is logged every 20,000 builder dispatches.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn builder_census(this: This, groups: [u32; 3], flags: u32) {
+    use std::collections::HashMap;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1")) || !is_builder(this) {
+        return;
+    }
+    static TABLE: std::sync::Mutex<Option<(u64, HashMap<String, (u64, u64, u32, [u32; 3], [u32; 3])>)>> =
+        std::sync::Mutex::new(None);
+    let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, table) = t.get_or_insert_with(Default::default);
+    *n += 1;
+    let e = table.entry(pipeline(this).shaders[0].hash.clone()).or_insert((0, 0, 0, [0; 3], [0; 3]));
+    e.0 += 1;
+    if groups.contains(&0) {
+        e.1 += 1;
+    }
+    e.2 |= flags;
+    e.3 = groups;
+    e.4 = std::array::from_fn(|i| e.4[i].max(groups[i]));
+    if n.is_multiple_of(20_000) {
+        let mut rows: Vec<_> = table.iter().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.0));
+        let text: Vec<String> = rows
+            .iter()
+            .map(|(h, (c, z, f, last, most))| format!("{h} x{c} empty {z} flags {f:#x} last {last:?} most {most:?}"))
+            .collect();
+        tracing::info!(dispatches = *n, stages = rows.len(), "bvh trace: builder stages: {}", text.join(" | "));
+    }
+}
+
 /// A stage of the builder was dropped after all: none runs from here on.
 #[cfg(windows)]
 pub(crate) fn builder_off(why: &'static str) {
@@ -471,6 +575,14 @@ pub(crate) fn builder_off(why: &'static str) {
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
+/// Whether the structure builder is asked for (`VICTORY_BVH_BUILDER=1`):
+/// title memory by address then goes through `crate::memory_arenas`
+/// (RT port 5) instead of `crate::memory`'s host copies.
+pub(crate) fn builder_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
@@ -700,6 +812,7 @@ fn hand_out(
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(n = b.pipelines.len() + 1, hash = %shaders[0].hash, "a stage of the ray-tracing structure builder");
         b.pipelines.push(host.clone());
         b.whole = false;
     }

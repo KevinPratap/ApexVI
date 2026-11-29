@@ -73,6 +73,9 @@ pub mod queue;
 mod queue2;
 #[cfg(windows)]
 mod upload;
+// Lists' upload memory below 2^40 (`VICTORY_UPLOAD_LOW=1`; from Belobug).
+#[allow(dead_code)]
+mod upload_low;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -83,8 +86,13 @@ mod safecopy;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+// The structure builder's memory by address on the card (from Belobug; not wired yet).
+#[allow(dead_code)]
+mod memory_arenas;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+mod slot_reads;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

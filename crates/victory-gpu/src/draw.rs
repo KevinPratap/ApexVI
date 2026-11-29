@@ -751,6 +751,20 @@ fn pass_timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// `VICTORY_RECHECK_STEP=<n>`: along the ladder above, a texture picked by index
+/// is looked at every `n` frames instead of only at the ladder's steps (opt-in).
+/// Of 221 such textures the title changed with nothing to tell of it in run
+/// batch166, the ladder found 58 only 56 frames and 15 only 176 frames after
+/// their upload: about 9 and 30 s at 6 fps of a stale or half-written texture
+/// on screen (the diner waitress's speckled face, wrong patches on clothes).
+/// Each look reads the 48 KiB fingerprint.
+fn recheck_step() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_RECHECK_STEP").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 0)
+    })
+}
+
 /// `VICTORY_RECHECK_LATER`: once the ladder above ends, how many frames later
 /// the memory of a texture picked by index is looked at again, and again, for
 /// the rest of the run (0, the default, keeps the old end: never again).
@@ -1189,6 +1203,19 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // All of every group, unless the dispatch says otherwise (`dispatch`).
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+            return 0;
+        }
+        // The title address of the builder's root view `slot` (RT, from
+        // Belobug draw.rs): its accesses go by address (`Lower::root_memory`).
+        if kind == victory_shader::emit::USER_ROOT_ADDRESS || kind == victory_shader::emit::USER_ROOT_ADDRESS + 1 {
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) if kind == victory_shader::emit::USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address)) => (address >> 32) as u32,
+                _ => 0,
+            };
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
@@ -1240,6 +1267,57 @@ impl State {
             }
         }
         crate::memory::ready(list, heap, &addresses, &constants, writes)
+    }
+
+    /// [`State::memory_ready`] through `crate::memory_arenas` (RT port 5,
+    /// with `VICTORY_BVH_BUILDER=1`): also the views whose addresses the
+    /// shader takes (the structures a trace walks) and the root views it may
+    /// write; from Belobug/VIctory-Belobug-AMD draw.rs `memory_ready`.
+    fn memory_ready_arenas(
+        &self,
+        list: &HostList,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        use_: crate::memory_arenas::Use,
+    ) -> Option<crate::memory::Ready> {
+        use victory_shader::{ResourceType, RootType};
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }?;
+        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (What it may write: its root views of unordered access.)
+        let written: Vec<u64> = t
+            .used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => None,
+            })
+            .collect();
+        for root in self.roots_ref(compute) {
+            match root {
+                // (Of a program that only walks structures, the structures'
+                // views below: its root views are constants and tables.)
+                Root::View(address) if use_ != crate::memory_arenas::Use::Reads => addresses.push(*address),
+                Root::Constants(values) => constants.extend_from_slice(values),
+                _ => {}
+            }
+        }
+        for u in &t.host.user_data {
+            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
+                let address = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(u.dword) * 4)
+                        .and_then(|view| crate::descriptor::host::buffer_range(&view))
+                        .map_or(0, |range| range.0),
+                    _ => 0,
+                };
+                addresses.push(address);
+            }
+        }
+        let r = crate::memory_arenas::ready(list, heap, &addresses, &written, &constants, use_, t.threads)?;
+        Some(crate::memory::Ready { directory: r.directory, faults: r.faults, base: r.base })
     }
 
     /// The bound heap holding `handle`.
@@ -1432,10 +1510,27 @@ impl State {
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
-                && !crate::pipeline::builder_quarantined(self.pipeline as This);
+                && !crate::pipeline::builder_quarantined(self.pipeline as This)
+                && !(t.threads != Some([1, 1, 1]) && crate::pipeline::builder_back_sizes_only(self.pipeline as This));
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let ready = if crate::pipeline::builder_asked() {
+                    // Only through a store by address: what it stores through
+                    // views is declared with them.
+                    let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                        crate::memory_arenas::Use::Builds { back: writes }
+                    } else {
+                        crate::memory_arenas::Use::Reads
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    if use_ == crate::memory_arenas::Use::Reads {
+                        crate::pipeline::note_walker(self.pipeline as This);
+                    }
+                    self.memory_ready_arenas(list, t, compute, use_)
+                } else {
+                    self.memory_ready(list, compute, writes)
+                };
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1552,16 +1647,43 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
-                if slot == victory_shader::emit::SLOT_FAULTS {
-                    // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
+                if slot == victory_shader::emit::SLOT_READS {
+                    // Ours: where shaders note the view-heap slots they read.
+                    if let Some((gpu, buffer)) = crate::slot_reads::address() {
+                        crate::slot_reads::STATS[4].fetch_add(1, Ordering::Relaxed);
+                        list.keep(buffer);
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
                             if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
                             } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_FAULTS {
+                    // Ours: where shaders note the pages they found empty.
+                    if let Some(m) = &memory {
+                        #[cfg(feature = "diagnostics")]
+                        let faults = crate::memory_arenas::fault_stages::address(&crate::pipeline::first_hash(self.pipeline as This))
+                            .inspect(|_| {
+                                if let Some(b) = crate::memory_arenas::fault_stages::buffer() {
+                                    list.keep(&b);
+                                }
+                            })
+                            .unwrap_or(m.faults);
+                        #[cfg(not(feature = "diagnostics"))]
+                        let faults = m.faults;
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, faults);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, faults);
                             }
                         }
                     }
@@ -2035,11 +2157,82 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        if bake {
+            self.bake_params(p, heap, host);
+        }
         PASS_BUDGET.set(Some(budget));
         self.heap_textures(list, heap, host);
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// `VICTORY_BAKE_PARAMS=1` (diagnostics, read-only): for the first 24
+    /// draws of the title's decoration bake, each buffer its shaders pick
+    /// by index through their tables' user data (the face blend's 1,216
+    /// bytes of parameters), and every dword of it that names a view-heap
+    /// slot holding a view: the dword's place, the slot, whether the host
+    /// slot is made from the title's record, and the view. The face blend
+    /// read nothing (batch186: its output compressed to black); which of
+    /// those numbers are its textures, and why are they not there?
+    #[cfg(feature = "diagnostics")]
+    fn bake_params(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_PARAMS").is_some_and(|v| v == "1")) {
+            return;
+        }
+        if SAID.fetch_add(1, Ordering::Relaxed) >= 24 {
+            return;
+        }
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in &t.host.user_data {
+                if u.root != RootType::Table {
+                    continue;
+                }
+                let index = self.user_value(false, u.slot, u.root, u.dword) / 32;
+                let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+                    continue;
+                };
+                let Some((address, len)) = crate::descriptor::host::buffer_range(&view) else {
+                    continue;
+                };
+                if len == 0 || len > 64 << 10 {
+                    continue;
+                }
+                let mut words = vec![0u32; (len / 4) as usize];
+                crate::host::copy_mapped(words.as_mut_ptr().cast(), address as *const u8, words.len() * 4, false);
+                let mut named = Vec::new();
+                for (at, &w) in words.iter().enumerate() {
+                    if w == 0 || w >= host.count() {
+                        continue;
+                    }
+                    let Some(handle) = heap.handle(w) else {
+                        continue;
+                    };
+                    let Some(v) = crate::descriptor::view(handle) else {
+                        continue;
+                    };
+                    let texture = crate::descriptor::host::is_texture_view(&v);
+                    let made = host.made_from(w, handle);
+                    let text: String = format!("{v:?}").chars().take(110).collect();
+                    named.push(format!("[{at}]={w} tex={texture} made={made} {text}"));
+                }
+                let head: Vec<String> = words.iter().take(48).map(|w| format!("{w:x}")).collect();
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    shader = %stage.shader.hash,
+                    slot = index,
+                    address = format_args!("{address:#x}"),
+                    len,
+                    dwords_head = head.join(" "),
+                    named = ?named,
+                    "bake params: a bake draw's parameter buffer and the view-heap slots its dwords name (VICTORY_BAKE_PARAMS=1)"
+                );
+            }
         }
     }
 
@@ -2163,6 +2356,16 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room();
+        // `VICTORY_SLOT_READS=1`: which slots shaders read; on a full card
+        // (`VICTORY_SLOT_EVICT`), the texture slots no shader read lately
+        // let their host copies go (`crate::slot_reads`).
+        crate::slot_reads::sample(frame, host.count());
+        if crate::slot_reads::evict_due(std::ptr::from_ref(host) as usize, frame) {
+            let went = host.texture_slots_evict(frame, 8192, !room);
+            if went > 0 {
+                once!("slot reads: texture slots no shader read lately are made null on a full card (VICTORY_SLOT_EVICT)");
+            }
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2309,7 +2512,16 @@ impl State {
                         let step = looks & 0x7f;
                         match RECHECK_FRAMES.get(usize::from(step) + 1) {
                             Some(wait) => {
-                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, step + 1, uploaded)
+                                // `VICTORY_RECHECK_STEP`: looks every so many frames until
+                                // the ladder's next look is due, then on up the ladder.
+                                let (wait, next) = match recheck_step() {
+                                    Some(n) => {
+                                        let due = uploaded + RECHECK_FRAMES[..=usize::from(step) + 1].iter().sum::<u64>();
+                                        (n, if frame + n >= due { step + 1 } else { step })
+                                    }
+                                    None => (*wait, step + 1),
+                                };
+                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, next, uploaded)
                             }
                             None => {
                                 // The ladder's end: done, or (VICTORY_RECHECK_LATER) a
@@ -2398,7 +2610,14 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // `VICTORY_SLOT_READS_WHEN_FULL=1`: a slot a shader read in
+                // the latest sample is made all the same (a few hundred a
+                // sample; `crate::slot_reads`).
+                let read_now = crate::slot_reads::when_full() && crate::slot_reads::read_lately(index);
+                if read_now {
+                    crate::slot_reads::STATS[5].fetch_add(1, Ordering::Relaxed);
+                }
+                if !has_its_texture && !read_now {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2586,7 +2805,7 @@ impl State {
     }
 
     /// Runs a dispatch on the host.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -2601,6 +2820,8 @@ impl State {
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::builder_census(self.pipeline as This, [x, y, z], flags);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2639,6 +2860,23 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        // Counted in threads: whole groups of them, and the program is told
+        // how many run in all, where it asks (its `bind` set that to all of
+        // them). From Belobug draw.rs, after DexNom/VIctory bc3cd4b0.
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
+            .then(|| p.stages.first().and_then(|s| s.translated().threads))
+            .flatten();
+        let threads = [x, y, z];
+        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        if size.is_some() {
+            if !crate::pipeline::is_builder(self.pipeline as This) {
+                once!("a dispatch counted in threads that is not the structure builder's");
+            }
+            if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
+                // SAFETY: an open list; the root signature has the word.
+                unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+            }
+        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -3933,6 +4171,34 @@ impl State {
         }
         true
     }
+}
+
+/// `DispatchX`: the counts are threads (the console's dispatch initiator bit
+/// "use thread dimensions"; DexNom/VIctory bc3cd4b0 via Belobug). Taken for
+/// groups, a rehydration stage of the structure builder ran up to 64 times
+/// its threads and stored over the structures after its own.
+const THREAD_DIMENSIONS: u32 = 0x20;
+
+/// Whether such counts are taken as threads (`VICTORY_THREAD_DIMENSIONS=1`;
+/// opt-in here, on in Belobug's tree). Only the structure builder dispatches
+/// this way in the title.
+fn thread_dimensions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THREAD_DIMENSIONS").is_some_and(|v| v == "1"))
+}
+
+/// The groups of `size` threads that hold `threads`.
+fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+/// Where a compute pipeline's user data has a word the host computes: the
+/// root parameter and the dword in it.
+fn compute_word(p: &crate::pipeline::host::HostPipeline, kind: u32) -> Option<(u32, u32)> {
+    let stage = p.stages.first().filter(|_| p.compute)?;
+    let (param, _) = stage.user_data?;
+    let word = stage.translated().host.user_data.iter().find(|u| u.root == RootType::Other(kind))?;
+    Some((param, word.index))
 }
 
 /// Where a compute pipeline's program takes the number of its first thread

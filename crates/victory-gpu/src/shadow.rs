@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -71,6 +71,13 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Of a copy with two sides: only the dwords the title changed go up
+    /// ([`Shadow::take_changed`]): shaders store in it by address what is
+    /// declared nowhere, and a whole page sent up would put stale bytes over
+    /// their stores. Set by [`by_address`] and [`Shadow::keep_stores`] (the
+    /// ray-traced structure builder's memory, `crate::memory_arenas`); false
+    /// for every other copy. From Belobug/VIctory-Belobug-AMD shadow.rs.
+    changes_only: AtomicBool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -2599,6 +2606,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            changes_only: AtomicBool::new(false),
             place: None,
             superseded: std::sync::atomic::AtomicBool::new(false),
             heat: [const { AtomicU64::new(0) }; 6],
@@ -3667,6 +3675,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if self.card.is_some() && self.changes_only.load(Ordering::Relaxed) {
+            return self.take_changed(from, to);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if crate::wide_copy::noting() {
@@ -3679,6 +3690,62 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] of a copy that holds shader stores ([`Shadow::changes_only`]):
+    /// title memory `[from, to)` (inside the buffer) is compared page by page
+    /// with what the CPU's side holds, and only the dwords that differ are
+    /// taken and go to the card's side. Both sides began as zeros, so a page
+    /// never taken sends exactly its non-zero dwords. What it cannot know:
+    /// that the title wrote a value over the same value. Port of Belobug's
+    /// `Shadow::take` (send-changed path).
+    fn take_changed(&self, from: usize, to: usize) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let title = &mut title[..n];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // SAFETY: inside the mapping of the copy's CPU side, which
+                // nothing else writes there meanwhile (the card copies from it).
+                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for (a, len) in changed_runs(title, held) {
+                    // Shaders store dwords: the whole of each.
+                    let lo = ((at + a) & !3).max(at) - at;
+                    let hi = ((at + a + len + 3) & !3).min(at + n) - at;
+                    match runs.last_mut() {
+                        Some((r, l)) if lo <= *r + *l => *l = (*l).max(hi - *r),
+                        _ => runs.push((lo, hi - lo)),
+                    }
+                }
+                for &(a, len) in &runs {
+                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    self.changed(at - start + a, at - start + a + len);
+                    self.card_changed(at - start + a, at - start + a + len);
+                }
+                at += n;
+            }
+        });
+        to - from
+    }
+
+    /// Shaders store in this copy what is declared nowhere: from here on only
+    /// the dwords the title changes go up ([`Shadow::take_changed`]).
+    pub(crate) fn keep_stores(&self) {
+        self.changes_only.store(true, Ordering::Relaxed);
+    }
+
+    /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
+    pub(crate) fn resend(&self, from: usize, to: usize) {
+        self.card_changed(from, to);
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -4600,6 +4667,95 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// Whether `[address, address + len)` lies in one title buffer: its start
+/// and bytes. From Belobug/VIctory-Belobug-AMD shadow.rs (ray-traced
+/// structure builder's memory, `crate::memory_arenas`).
+#[allow(dead_code)]
+pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
+    let end = address.checked_add(len)?;
+    let map = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
+    found.map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// Whether a title buffer of at most `most` bytes lies in `[address, address
+/// + len)`, all of it or in part. From Belobug, as [`in_buffer`].
+#[allow(dead_code)]
+pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
+    let map = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address.saturating_sub(most), 0)..(address + len, 0))
+        .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+}
+
+/// Bytes of [`by_address`] copies on the card's own memory, since the start.
+static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A copy of the memory `[start, start + len)` (an arena of
+/// `crate::memory_arenas`', its directory, title memory around a small
+/// buffer) for the programs that find memory by address, on the card: the
+/// structures rays are traced through, read with every step of every ray.
+///
+/// What shaders write there by address is not brought back, so the copy is
+/// the only place that has it; the CPU's side holds the bytes as last taken,
+/// and only dwords that changed since go up ([`Shadow::take_changed`]).
+/// At most `VICTORY_MEMORY_CARD_MB` (4096) on the card's own memory, and only
+/// while the card has room (97 % of its budget); past that the side shaders
+/// see is in the PC's memory. Port of Belobug/VIctory-Belobug-AMD shadow.rs
+/// `by_address` (their Card's `touched` is our `masked`).
+#[allow(dead_code)]
+pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    if !cards() || !host.card_ready() {
+        return None;
+    }
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let most = *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    });
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let (staging, data) = host.shared_buffer(len)?;
+    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+        host.uav_buffer(len).or_else(|| {
+            USED.fetch_sub(len, Ordering::Relaxed);
+            None
+        })
+    } else {
+        if room {
+            USED.fetch_sub(len, Ordering::Relaxed);
+        }
+        None
+    };
+    let buffer = match on_card {
+        Some(buffer) => {
+            BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            buffer
+        }
+        None => host.shared_buffer(len)?.0,
+    };
+    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
+    // (Counted down with the windows' on the card when it goes.)
+    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        masked: Mutex::default(),
+        size: len,
+    });
+    let shadow = Arc::new(shadow);
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    Some(shadow)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (

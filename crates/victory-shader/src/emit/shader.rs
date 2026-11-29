@@ -49,8 +49,21 @@ pub const SLOT_MEMORY: u8 = 254;
 pub const SLOT_FAULTS: u8 = 253;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
+/// In a directory entry's first dword: shaders do not store there by address
+/// (a title buffer the structure builder has not been given to write). From
+/// Belobug/VIctory-Belobug-AMD emit/shader.rs (`crate`-external user:
+/// `victory_gpu`'s `memory_arenas`; the lowering honours it in RT port 4).
+pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// The root UAV `u<SLOT_READS>` in [`ROOT_CBV_SPACE`] of a pixel
+/// shader that picks views from the view heap by an index it computes, with
+/// `VICTORY_SLOT_READS=1` (diagnostic, opt-in; part of the translation): a
+/// raw buffer of [`SLOT_STRIDES_COUNT`] dwords where the shader stores 1 at
+/// dword `i` for each view-heap slot `i` it makes a handle of. The host
+/// reads it back to learn which slots shaders read lately (the host copies
+/// that slots hold and no shader reads can then be let go).
+pub const SLOT_READS: u8 = 252;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -75,6 +88,19 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// parts, each with the groups before it here. Asked for by compute programs
 /// that are told the x number alone (the one-dimensional ones).
 pub const USER_GROUP_BASE: u32 = 0x104;
+/// In a program with a spilled user-data table (the ray-traced structure
+/// builder): the low 32 bits of the title address of root view `slot`;
+/// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. The builder's accesses
+/// through its root views go by address (`Lower::root_memory`). From
+/// Belobug/VIctory-Belobug-AMD (their 0x104; 0x108 here, our 0x104 is
+/// [`USER_GROUP_BASE`]).
+pub const USER_ROOT_ADDRESS: u32 = 0x108;
+/// Of a compute program the title dispatches by a count of threads (the
+/// structure builder's of one dimension): how many threads run in all; 0
+/// (the host's default): every thread of every group. Lanes past it leave
+/// (`Lower::partial_active`). From Belobug/VIctory-Belobug-AMD, after
+/// DexNom/VIctory bc3cd4b0 (their 0x106; 0x10a here).
+pub const USER_DISPATCH_THREADS_X: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -465,6 +491,29 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        if !sampler && self.pixel && super::slot_reads() {
+            // Which slot this reads, for the host (`SLOT_READS`).
+            let last = self.m.i32(SLOT_STRIDES_COUNT - 1);
+            let i32t = self.t.i32;
+            let at = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.m.tag(at, super::bitcode::Tag::Clamp);
+            let two = self.m.i32(2);
+            let byte = self.m.bin(block, super::bitcode::Bin::Shl, at, two);
+            let reads = self.root_uav_handle(SLOT_READS);
+            let iu = self.m.undef(i32t);
+            let one = self.m.i32(1);
+            let mask = self.m.i8(1);
+            let align = self.m.i32(4);
+            let void = self.t.void;
+            self.op(
+                block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[reads, byte, iu, one, iu, iu, iu, mask, align],
+            );
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,

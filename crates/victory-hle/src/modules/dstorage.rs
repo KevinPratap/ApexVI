@@ -913,7 +913,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     };
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
+            .map(|()| {
+                bcpack_dump(bc, request, &source, out);
+                out.len()
+            })
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
@@ -924,6 +927,33 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// `VICTORY_BCPACK_DUMP=<folder>` (diagnostics): each BCPack request's packed
+/// chunk (after zlib) and what the decoder made of it are written there as
+/// `<n>-bc<k>-<destination>-<file offset>.src` and `.out`, up to
+/// `VICTORY_BCPACK_DUMP_MAX` requests (2,000), so the decoder can be run
+/// again on the title's own data offline and its blocks looked at (the
+/// speckled faces of the diner and the cell block, 2026-11-28).
+fn bcpack_dump(bc: u8, request: &Request, source: &[u8], out: &[u8]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DIR: std::sync::OnceLock<Option<(std::path::PathBuf, u32)>> = std::sync::OnceLock::new();
+    static N: AtomicU32 = AtomicU32::new(0);
+    let Some((dir, max)) = DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_BCPACK_DUMP")?);
+        let max = std::env::var("VICTORY_BCPACK_DUMP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some((dir, max))
+    }) else {
+        return;
+    };
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n >= *max {
+        return;
+    }
+    let stem = format!("{n:05}-bc{bc}-{:x}-{:x}", request.destination as usize, request.offset);
+    let _ = std::fs::write(dir.join(format!("{stem}.src")), source);
+    let _ = std::fs::write(dir.join(format!("{stem}.out")), out);
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

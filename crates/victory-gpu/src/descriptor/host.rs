@@ -121,6 +121,29 @@ pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
         .min()
 }
 
+/// `VICTORY_BAKE_TRACE=1` (diagnostics): the placed-texture spans of slots
+/// shaders pick by index that hold title address `at` or start within
+/// 256 KiB after it: (start, end, slots).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn spans_around(at: u64) -> Vec<(u64, u64, usize)> {
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for spans in heaps.iter().filter_map(std::sync::Weak::upgrade) {
+        let spans = spans.lock().unwrap_or_else(|e| e.into_inner());
+        for (&start, span) in spans.by_start.range(..=at).rev().take(256) {
+            if span.0 > at {
+                out.push((start, span.0, span.1.len()));
+            }
+        }
+        for (&start, span) in spans.by_start.range(at + 1..at + (256 << 10)).take(16) {
+            out.push((start, span.0, span.1.len()));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The lowest level that a view of the placed texture at `start` shows,
 /// over the slots shaders pick by index that hold one now. The title
 /// views a texture from the first level it holds. `None`: no such slot.
@@ -674,6 +697,10 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
 
+/// The due frame of a queued slot made null for want of reads
+/// ([`HostHeap::texture_slots_evict`]): due only once a shader reads it.
+const PARKED: u64 = u64::MAX;
+
 /// Frames a write of a table's slot waits in the queue for the draw that
 /// reads it, before the slot is taken for one shaders pick by index.
 /// Frames as `crate::frame::current` counts them: in its opening cutscene
@@ -762,18 +789,43 @@ impl TextureQueue {
     ///   25,000-40,000 while the textures of the shot on screen waited
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
+    ///
+    /// With `VICTORY_SLOT_READS=1`, ahead of all of them the ones shaders
+    /// read in the latest sample (`crate::slot_reads`), among them the
+    /// slots parked for want of reads ([`PARKED`]), which are due only then.
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        let reads = crate::slot_reads::on();
+        let mut lately: Vec<(u64, u32, u64)> = Vec::new();
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
+        for (&index, w) in self.slots.iter() {
+            let read = reads && crate::slot_reads::read_lately(index);
+            if w.due == PARKED {
+                if read {
+                    crate::slot_reads::STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lately.push((w.written, index, w.write));
+                }
+                continue;
+            }
+            if w.due > frame {
+                continue;
+            }
+            let class = if read {
+                &mut lately
+            } else if w.looks > 0 || w.mapped > 0 {
+                &mut again
+            } else {
+                &mut fresh
+            };
             class.push((w.written, index, w.write));
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        lately.sort_unstable_by(newest_first);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        let mut order: Vec<(u32, u64)> =
+            lately.iter().chain(&again).map(|&(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -1689,6 +1741,81 @@ impl HostHeap {
         true
     }
 
+    /// With `VICTORY_SLOT_EVICT=<frames>` (and `VICTORY_SLOT_READS=1`): up
+    /// to `most` host slots holding a view of a texture the title may fill,
+    /// that no shader picked by index and no draw read through a table for
+    /// that many frames, are made null again (their host copies are then
+    /// the sweep's, `crate::resource::let_go_idle`) and parked in the queue
+    /// until a shader reads one ([`PARKED`]). Returns how many.
+    /// `act` false: only counted. Every 10th call says what it found.
+    pub(crate) fn texture_slots_evict(&self, frame: u64, most: usize, act: bool) -> usize {
+        let Some(frames) = crate::slot_reads::evict_frames() else {
+            return 0;
+        };
+        // Made slots holding something; of them, read lately by index;
+        // through a table lately; not a texture view; candidates.
+        let mut c = [0u64; 5];
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        {
+            let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+            for (index, &key) in made.iter().enumerate() {
+                if out.len() >= most {
+                    break;
+                }
+                let index = index as u32;
+                if key == 0 || kept.get(index as usize).is_none_or(Option::is_none) {
+                    continue;
+                }
+                c[0] += 1;
+                if !crate::slot_reads::unread(index, frame) {
+                    c[1] += 1;
+                    continue;
+                }
+                let tabled = self.tabled_stamp(index) & !TABLED_READ;
+                if tabled != 0 && u64::from(now.wrapping_sub(tabled)) <= frames {
+                    c[2] += 1;
+                    continue;
+                }
+                if !view_at(key as u32, (key >> 32) as u32).is_some_and(|v| is_texture_view(&v)) {
+                    c[3] += 1;
+                    continue;
+                }
+                c[4] += 1;
+                if act {
+                    out.push(index);
+                }
+            }
+        }
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(10) {
+            tracing::info!(
+                frame,
+                act,
+                held = c[0],
+                read_by_index = c[1],
+                read_by_table = c[2],
+                not_texture = c[3],
+                unread_textures = c[4],
+                "slot reads: made slots by what holds them (VICTORY_SLOT_EVICT)"
+            );
+        }
+        for &index in &out {
+            self.unmake(&mut made, index);
+        }
+        drop(made);
+        if !out.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &index in &out {
+                textures.changed(index, frame, PARKED);
+                self.set_queued(index, true);
+            }
+            crate::slot_reads::STATS[2].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        out.len()
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, made: &mut [u64], index: u32) {
@@ -2189,6 +2316,45 @@ impl HostHeap {
         }
         self.mirror(index, handle, false);
         true
+    }
+
+    /// `VICTORY_HEAP_AUDIT=1` (diagnostics): of slots `0..count` of the title's
+    /// heap at `start` (records `step` bytes apart), those whose host
+    /// descriptor was made from another record than the one there now
+    /// (stale), and those holding a view of ours never made (unmade; slots
+    /// left for their draws are 0 by design and are counted apart), with a
+    /// few slot numbers of each.
+    pub(crate) fn audit(&self, start: u64, step: u64, count: u32) -> ([u64; 4], Vec<u32>) {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut stale, mut unmade, mut views, mut tabled) = (0u64, 0u64, 0u64, 0u64);
+        let frame = crate::frame::current();
+        let mut some = Vec::new();
+        for index in 0..count.min(self.count) {
+            let handle = start + u64::from(index) * step;
+            let mut rec = [0u32; 3];
+            if !crate::host::read_into(handle as *const u8, bytemuck_bytes(&mut rec)) {
+                continue;
+            }
+            let [tag, i, generation] = rec;
+            if tag != VIEW_TAG || view_at(i, generation).is_none() {
+                continue;
+            }
+            views += 1;
+            let key = u64::from(generation) << 32 | u64::from(i);
+            let have = made[index as usize];
+            if have == 0 {
+                unmade += 1;
+            } else if have != key {
+                stale += 1;
+                if self.tabled_lately(index, frame) {
+                    tabled += 1;
+                }
+                if some.len() < 12 {
+                    some.push(index);
+                }
+            }
+        }
+        ([views, stale, unmade, tabled], some)
     }
 
     /// [`HostHeap::mirror_copied`] for every record of one changed page of
@@ -4996,4 +5162,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             "a 16-bit view read as a float must come back zero (the bug)"
         );
     }
+}
+
+/// The bytes of `words`, to read title memory into.
+fn bytemuck_bytes(words: &mut [u32; 3]) -> &mut [u8] {
+    // SAFETY: twelve plain bytes.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 12) }
 }

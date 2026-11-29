@@ -114,7 +114,7 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
@@ -189,7 +189,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 #[cfg(windows)]
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Vec<u8>>,
+    _uploads: Vec<Upload>,
     _state: crate::draw::State,
 }
 
@@ -958,6 +958,49 @@ pub(crate) struct CopyLocation {
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
+/// `VICTORY_BAKE_TRACE=1`: the first copy into each of up to 400 title
+/// textures, with the texture's title address and the placed views of
+/// other textures over that memory (`crate::descriptor::host::spans_around`).
+/// The title bakes characters' face textures on the card and copies the
+/// compressed levels into small textures (128x128, BC1/BC7): are those
+/// placed in the memory of the textures the face shaders sample?
+#[cfg(all(windows, feature = "diagnostics"))]
+fn bake_trace(dst: This, kind: u32, sub: u32, x: u32, y: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_TRACE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 400 || seen.contains(&(dst as usize)) {
+            return;
+        }
+        seen.push(dst as usize);
+    }
+    let Some((at, w, h, format, levels)) = crate::resource::texture_described(dst) else {
+        return;
+    };
+    let spans: Vec<String> = crate::descriptor::host::spans_around(at)
+        .iter()
+        .map(|&(s, e, n)| format!("{s:#x}..{e:#x} ({} KiB, {n} slots, {:+})", (e - s) >> 10, s as i64 - at as i64))
+        .collect();
+    tracing::info!(
+        texture = ?dst,
+        at = format_args!("{at:#x}"),
+        w,
+        h,
+        format,
+        levels,
+        kind,
+        sub,
+        x,
+        y,
+        spans = ?spans,
+        "bake trace: a copy into a title texture, and the placed views over its memory"
+    );
+}
+
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1074,6 +1117,8 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        #[cfg(feature = "diagnostics")]
+        bake_trace(dst.resource, dst.kind, dst.footprint.offset as u32, x, y);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1118,9 +1163,86 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if src.kind != FOOTPRINT && !same {
+            bake_dump(list, &from, to, dst.footprint.offset as u32, host_box);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// `VICTORY_BAKE_DUMP=<dir>` (diagnostics): for up to 80 copies from a
+/// texture of 16-byte texels (R32G32B32A32: the title's block compressors
+/// write one block a texel) into a block-compressed texture, the source
+/// subresource as the card holds it after the copy, written to
+/// `<dir>/<n>-f<dst format>-<dst w>x<dst h>-sub<dst sub>-src<w>x<h>-pitch<p>-box<l,t,r,b>.bin`
+/// once the list has run: are the blocks the compressor made sound?
+#[cfg(all(windows, feature = "diagnostics"))]
+fn bake_dump(
+    list: &crate::host::HostList,
+    from: &CopyLocation,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    sub: u32,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var("VICTORY_BAKE_DUMP").ok()).as_ref() else {
+        return;
+    };
+    // SAFETY: live textures (the source is the host copy set above).
+    let (source, dest) = unsafe {
+        let source: &ID3D12Resource = &*std::ptr::from_ref(&from.resource).cast::<ID3D12Resource>();
+        (source.GetDesc(), to.GetDesc())
+    };
+    let bc = matches!(dest.Format.0, 70..=84 | 94..=99);
+    if !bc || source.Format.0 != 3 || source.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return;
+    }
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 80 {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let src_sub = from.footprint.offset as u32;
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let (mut rows, mut row, mut total) = (0u32, 0u64, 0u64);
+    // SAFETY: outputs for one subresource.
+    unsafe {
+        host.device.GetCopyableFootprints(&source, src_sub, 1, 0, Some(&mut footprint), Some(&mut rows), Some(&mut row), Some(&mut total));
+    }
+    let Some(buffer) = host.read_back_buffer(total) else {
+        return;
+    };
+    // SAFETY: a live texture; borrowed pointers the locations never release.
+    let (f, t) = unsafe {
+        (
+            D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&from.resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+            },
+            D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            },
+        )
+    };
+    // The source is in the copy source state (set for the title's copy).
+    // SAFETY: an open list; our read-back buffer, which the dump keeps.
+    unsafe { list.list.CopyTextureRegion(&t, 0, 0, 0, &f, None) };
+    // SAFETY: the title's box, if any.
+    let b = host_box.map(|b| unsafe { *b }).map_or((0, 0, 0, 0), |b| (b.left, b.top, b.right, b.bottom));
+    let path = format!(
+        "{dir}/{n:03}-f{}-{}x{}-sub{sub}-src{}x{}-pitch{}-box{},{},{},{}.bin",
+        dest.Format.0, dest.Width, dest.Height, source.Width, source.Height, footprint.Footprint.RowPitch, b.0, b.1, b.2, b.3
+    );
+    list.defer_dump(buffer, path, total as usize);
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1418,11 +1540,12 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
-/// host has no use for (the ray-tracing builder dispatches this way).
-extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+/// `DispatchX(x, y, z, flags)`: a dispatch with console flags, of which the
+/// host follows one: the counts are threads, not groups (`draw.rs`
+/// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
+extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     #[cfg(windows)]
-    state::dispatch(this, x, y, z);
+    state::dispatch_flags(this, x, y, z, flags);
     #[cfg(not(windows))]
     {
         let _ = (this, x, y, z);
@@ -1536,6 +1659,8 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
     reset(this, allocator, pipeline)
 }
 
+use crate::upload_low::Upload;
+
 /// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
 /// owns until it is reset, which the CPU writes and the GPU reads at the
 /// same address; null on failure. The title's BVH builder puts
@@ -1549,13 +1674,18 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
-    let start = block.as_mut_ptr();
+    // Below 2^40 with `VICTORY_UPLOAD_LOW=1` (RT port 5, from Belobug
+    // list.rs), where a translated shader reads it by address; else a
+    // zeroed heap block, as before.
+    let Some(mut block) = Upload::new(len) else {
+        return std::ptr::null_mut();
+    };
+    let start = block.start();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    // Moving the vector keeps its heap block where it is.
+    // Moving the block keeps its memory where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     at
 }
@@ -1711,7 +1841,12 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z));
+        with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+    }
+    /// [`dispatch`] with the console's dispatch flags (`DispatchX`).
+    pub(super) fn dispatch_flags(this: This, x: u32, y: u32, z: u32, flags: u32) {
+        super::count_dispatch();
+        with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.

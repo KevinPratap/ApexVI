@@ -209,8 +209,9 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        let first_whole = bc7_dictionary_first();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|k| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,11 +223,18 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                if k == 0 && first_whole {
+                    // The first entry has no repeated widths: 32 indices.
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    // Unused: the widths again in all entries but the first.
+                    r.u16();
+                    // Only 15 slots for set 1, which no entry uses (0 bits).
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -744,6 +752,18 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// Whether the first BC7 dictionary entry is read as the other entries'
+/// layout says it is not: no repeated widths, 32 indices
+/// (`VICTORY_BC7_DICTIONARY_FIRST=1`; off by default). Read like the others,
+/// its indices were one off, and the blocks a stream's start takes from it
+/// decoded wrong. From Marvisak/VIctory pull request 3386
+/// (legayclightning22, 7520d2f87), whose test pins the entry's first set
+/// to [2, 1, 0, ...].
+fn bc7_dictionary_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BC7_DICTIONARY_FIRST").is_some_and(|v| v == "1"))
+}
+
 /// Whether BC7 channel rotation is restricted to modes 4 and 5
 /// (`VICTORY_BC7_ROTATION=1`). Off by default.
 fn bc7_modes_4_5_only() -> bool {
@@ -1184,6 +1204,19 @@ mod tests {
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
+    }
+
+    /// With `VICTORY_BC7_DICTIONARY_FIRST=1` the first BC7 dictionary entry's
+    /// first set is the one pull request 3386 pins (run with the variable set).
+    #[test]
+    fn bc7_dictionary_first_entry_set() {
+        let t = super::Tables::builtin().unwrap();
+        let first = t.bc7[0].1.ix[0];
+        if super::bc7_dictionary_first() {
+            assert_eq!(first, [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        } else {
+            assert_ne!(first, [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
     }
 
     use super::*;
