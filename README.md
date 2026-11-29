@@ -17,14 +17,19 @@ It implements the Xbox Series X|S GDK runtime the title links against
 Tested on one machine: Windows 11, NVIDIA RTX 4050 Laptop (**6 GB VRAM**, 32-lane waves),
 Intel Core i7-12650H, 32 GB RAM, the Series S profile (`--console series-s`), 1920x1080.
 
-| | |
-|---|---|
-| Menus, loading screens, account picker | visible, sharp and responsive at **30 fps** (both `PresentX` planes composed; UI and loading art kept at full size) |
-| Character control, HUD, audio | controllable in the world (movement, camera, HUD prompts, pause/menus, audio); played from the opening room through the yard to the outdoor pier/parking scene |
-| Picture in the world | lit and textured on 6 GB VRAM: whole character torsos and wire-mesh windows (`VICTORY_MESH_9BIT_CORNERS`), clean BC7 clothing (`VICTORY_BC7_ROTATION`), indirect garbage clamp (`VICTORY_INDIRECT_ZERO_GARBAGE`) |
-| Frame rate in the world | **6.35-7.5 fps** by scene (133-158 ms/frame; outdoor pier ~6.35 fps, opening room ~7.5 fps), up from 4.8 fps (210 ms) at the start of this fork |
-| Stability | **14-15 minute** continuous runs with no crash or device loss; the title's hang watchdog is stepped over |
-| Known limits on this 6 GB laptop | CPU submit-thread preparation (~102-135 ms/frame) caps frame rate below full speed; interiors without direct light rely on the ambient stand-in while ray-traced passes do not run |
+| Area | Status | Details |
+|---|---|---|
+| Menus, loading screens, account picker | ✅ Works | visible, sharp and responsive at **30 fps** (both `PresentX` planes composed; UI and loading art kept at full size) |
+| Character control, HUD, audio | ✅ Works | controllable in the world (movement, camera, HUD prompts, pause/menus, audio); played from the opening room through the yard to the outdoor pier/parking scene |
+| Picture in the world | 🟡 Partial | lit and textured on 6 GB VRAM: whole character torsos and wire-mesh windows (`VICTORY_MESH_9BIT_CORNERS`), clean BC7 clothing (`VICTORY_BC7_ROTATION`), indirect garbage clamp (`VICTORY_INDIRECT_ZERO_GARBAGE`) |
+| Frame rate in the world | 🟡 Partial | **6.35-7.5 fps** by scene (133-158 ms/frame; outdoor pier ~6.35 fps, opening room ~7.5 fps), up from 4.8 fps (210 ms) at the start of this fork; CPU submit-thread preparation (~102-135 ms/frame) is the limit |
+| Stability | ✅ Works | **14-15 minute** continuous runs with no crash or device loss; the title's hang watchdog is stepped over |
+| Ray-traced passes | ❌ Missing | the ray-tracing structure builder does not run; interiors without direct light rely on the ambient stand-in |
+
+**Tests (2026-11-30):** `cargo test --workspace --locked` on `apex/main` runs 707
+unit and integration tests: 700 pass, 7 fail and 12 are ignored. The 7 failures are
+shader-translation checks that run on the card (ray-intersection node tests, `v_permlane16`,
+`ds_min/max_f32`, whole-wave f64 sums) and are being fixed.
 
 ### Where a frame goes
 
